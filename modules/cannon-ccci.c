@@ -376,6 +376,15 @@ static bool enable_vsim2;
 module_param(enable_vsim2, bool, 0444);
 static unsigned int vsim_uv = 1800000;
 module_param(vsim_uv, uint, 0444);
+static bool enable_vpa;
+module_param(enable_vpa, bool, 0444);
+static unsigned int vpa_uv = 3300000;
+module_param(vpa_uv, uint, 0444);
+static bool enable_rf_fe;
+module_param(enable_rf_fe, bool, 0444);
+static struct regulator *vpa_reg;
+static struct regulator *rf_fe_regs[3];
+static const char * const rf_fe_names[3] = { "vfe28", "vrf18", "vrfck_1" };
 
 /* Status parameters */
 static bool hs1_seen;
@@ -1087,6 +1096,29 @@ static struct regulator *enable_vsim_rail(const char *name)
 	return reg;
 }
 
+static struct regulator *enable_rail_uv(const char *name, unsigned int uv)
+{
+	struct regulator *reg;
+	int ret = 0;
+
+	reg = regulator_get(NULL, name);
+	if (IS_ERR(reg)) {
+		pr_warn("cannon-ccci: %s get failed: %ld\n", name, PTR_ERR(reg));
+		return NULL;
+	}
+	if (uv)
+		ret = regulator_set_voltage(reg, uv, uv);
+	if (!ret && !regulator_is_enabled(reg))
+		ret = regulator_enable(reg);
+	pr_info("cannon-ccci: rail %s uv=%d en=%d ret=%d\n",
+		name, regulator_get_voltage(reg), regulator_is_enabled(reg), ret);
+	if (ret) {
+		regulator_put(reg);
+		return NULL;
+	}
+	return reg;
+}
+
 static void append_rt(u8 **cur, struct ccci_runtime_feature *rf, const void *data)
 {
 	u32 i;
@@ -1429,6 +1461,22 @@ static void cleanup_all(void)
 		regulator_put(vsim2_reg);
 		vsim2_reg = NULL;
 	}
+	if (vpa_reg) {
+		regulator_disable(vpa_reg);
+		regulator_put(vpa_reg);
+		vpa_reg = NULL;
+	}
+	{
+		int k;
+
+		for (k = 0; k < 3; k++) {
+			if (rf_fe_regs[k]) {
+				regulator_disable(rf_fe_regs[k]);
+				regulator_put(rf_fe_regs[k]);
+				rf_fe_regs[k] = NULL;
+			}
+		}
+	}
 	if (smem_va) {
 		memunmap(smem_va);
 		smem_va = NULL;
@@ -1559,6 +1607,12 @@ static int __init cannon_ccci_init(void)
 		vsim1_reg = enable_vsim_rail("vsim1");
 	if (enable_vsim2)
 		vsim2_reg = enable_vsim_rail("vsim2");
+	if (enable_vpa)
+		vpa_reg = enable_rail_uv("vpa", vpa_uv);
+	if (enable_rf_fe) {
+		for (i = 0; i < 3; i++)
+			rf_fe_regs[i] = enable_rail_uv(rf_fe_names[i], 0);
+	}
 
 	if (do_flight_off)
 		set_flight_mode(MD_FLIGHT_MODE_OFF);
