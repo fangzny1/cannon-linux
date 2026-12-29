@@ -1015,7 +1015,7 @@
 +
 +/* SPMI PMIC MT6315 (slave 3) supplying modem/APU rails */
 +&spmi {
-+	status = "disabled";
++	status = "okay";
 +
 +	mt6315_3: pmic@3 {
 +		compatible = "mediatek,mt6315-regulator";
