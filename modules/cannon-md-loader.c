@@ -89,8 +89,12 @@ static char md_part[128] = "/dev/sdc21";
 module_param_string(md_part, md_part, sizeof(md_part), 0444);
 static bool load_only = true;
 module_param(load_only, bool, 0444);
+static bool release_only;
+module_param(release_only, bool, 0444);
 static bool release;
 module_param(release, bool, 0444);
+static bool skip_ccif_clear;
+module_param(skip_ccif_clear, bool, 0444);
 static bool keep_flight = true;
 module_param(keep_flight, bool, 0444);
 static bool query_boot_status;
@@ -509,7 +513,7 @@ static int __init cannon_md_loader_init(void)
 	if (ret || !match_target_serial(cmdline))
 		return -ENODEV;
 
-	if (load_only) {
+	if (load_only && !release_only) {
 		ret = load_md_images();
 		pr_info("cannon-md-loader: load_only ret=%d rom=%d drdi=%d dsp=%d drdi_base=%#lx\n",
 			ret, rom_loaded, drdi_loaded, dsp_loaded, drdi_base);
@@ -526,16 +530,47 @@ static int __init cannon_md_loader_init(void)
 		goto out;
 	}
 
-	set_flight_mode(1);
-	if (!md1_power_off(spm, infra)) {
-		ret = -ETIMEDOUT;
-		goto out;
-	}
+	if (release_only) {
+		/*
+		 * Use stock Xiaomi LK's already-loaded, EMI-MPU-locked MD1
+		 * state directly: verify BROM ready, ensure clocks/bus/vrfdig,
+		 * optionally release (cmd=0), and poll CCIF for HS1.
+		 */
+		arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL,
+			      CCCI_SECURE_POWER_CONFIG, 3,
+			      0, 0, 0, 0, 0, &res);
+		if (res.a0 != 0) {
+			pr_err("cannon-md-loader: release_only refused: CHECK_DONE a0=%lu\n",
+			       res.a0);
+			ret = -EAGAIN;
+			goto out;
+		}
+		md_pwr_status = readl(spm + SPM_PWR_STATUS);
+		md1_pwr_con = readl(spm + SPM_MD1_PWR_CON);
+		md_ext_buck_iso = readl(spm + SPM_MD_EXT_BUCK_ISO);
+		prot_before = readl(infra + INFRA_MD_PROT_STA);
+		vdnr_before = readl(infra + INFRA_MD_VDNR_STA);
+		pr_info("cannon-md-loader: release_only pre: pwr_sta=%08lx con=%08lx buck=%08lx prot=%08lx vdnr=%08lx\n",
+			md_pwr_status, md1_pwr_con, md_ext_buck_iso,
+			prot_before, vdnr_before);
+		if (!(md_pwr_status & BIT(0))) {
+			pr_err("cannon-md-loader: MD1 MTCMOS is OFF; refusing release_only\n");
+			ret = -ENODEV;
+			goto out;
+		}
+		power_ok = true;
+	} else {
+		set_flight_mode(1);
+		if (!md1_power_off(spm, infra)) {
+			ret = -ETIMEDOUT;
+			goto out;
+		}
 
-	ret = load_md_images();
-	if (ret) {
-		pr_err("cannon-md-loader: load failed ret=%d\n", ret);
-		goto out;
+		ret = load_md_images();
+		if (ret) {
+			pr_err("cannon-md-loader: load failed ret=%d\n", ret);
+			goto out;
+		}
 	}
 
 	writel(readl(top) & ~(BIT(8) | BIT(9)), top);
@@ -560,11 +595,15 @@ static int __init cannon_md_loader_init(void)
 	prot_after = readl(infra + INFRA_MD_PROT_STA);
 	vdnr_after = readl(infra + INFRA_MD_VDNR_STA);
 
-	writel(BIT(7) | BIT(8), infra + INFRA_CCIF_RESET0);
-	writel(BIT(7) | BIT(8), infra + INFRA_CCIF_RESET1);
-	for (i = 0; i < CCIF_SRAM_SIZE / sizeof(u32); i++) {
-		writel(0, ccif_ap + CCIF_CHDATA + i * sizeof(u32));
-		writel(0, ccif_md + CCIF_CHDATA + i * sizeof(u32));
+	if (!skip_ccif_clear) {
+		if (!release_only) {
+			writel(BIT(7) | BIT(8), infra + INFRA_CCIF_RESET0);
+			writel(BIT(7) | BIT(8), infra + INFRA_CCIF_RESET1);
+		}
+		for (i = 0; i < CCIF_SRAM_SIZE / sizeof(u32); i++) {
+			writel(0, ccif_ap + CCIF_CHDATA + i * sizeof(u32));
+			writel(0, ccif_md + CCIF_CHDATA + i * sizeof(u32));
+		}
 	}
 
 	ret = ensure_vrfdig();
@@ -573,15 +612,17 @@ static int __init cannon_md_loader_init(void)
 		goto out;
 	}
 
-	if (!keep_flight)
-		set_flight_mode(MD_FLIGHT_MODE_OFF);
+	if (!release_only) {
+		if (!keep_flight)
+			set_flight_mode(MD_FLIGHT_MODE_OFF);
 
-	power_ok = md1_power_on(spm);
-	pr_info("cannon-md-loader: power_ok=%d pwr_con=%08lx buck=%08lx sta=%08lx\n",
-		power_ok, md1_pwr_con, md_ext_buck_iso, md_pwr_status);
-	if (!power_ok) {
-		ret = -ETIMEDOUT;
-		goto out;
+		power_ok = md1_power_on(spm);
+		pr_info("cannon-md-loader: power_ok=%d pwr_con=%08lx buck=%08lx sta=%08lx\n",
+			power_ok, md1_pwr_con, md_ext_buck_iso, md_pwr_status);
+		if (!power_ok) {
+			ret = -ETIMEDOUT;
+			goto out;
+		}
 	}
 
 	if (release) {
@@ -600,8 +641,15 @@ static int __init cannon_md_loader_init(void)
 		unsigned long r = readl(ccif_ap + CCIF_RCHNUM) |
 				  readl(ccif_md + CCIF_RCHNUM);
 
-		if (r != rch_seen)
+		if (r != rch_seen) {
 			rch_changes++;
+			pr_info("cannon-md-loader: t=%ums rch=%08lx ap_s0=%08x ap_s1=%08x md_s0=%08x md_s1=%08x\n",
+				waited, r,
+				readl(ccif_ap + CCIF_CHDATA),
+				readl(ccif_ap + CCIF_CHDATA + 4),
+				readl(ccif_md + CCIF_CHDATA),
+				readl(ccif_md + CCIF_CHDATA + 4));
+		}
 		rch_seen |= r;
 		msleep(100);
 	}
