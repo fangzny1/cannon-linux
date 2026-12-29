@@ -100,11 +100,17 @@ jobs:
           done
           curl -fsSL --retry 3 -o work/busybox.deb "${BUSYBOX_DEB_URL}"
           dpkg-deb -x work/busybox.deb work/bb-extract
-          BB=$(find work/bb-extract -type f -name busybox | head -n 1)
+          BB=""
+          for cand in work/bb-extract/usr/bin/busybox work/bb-extract/bin/busybox; do
+            if [ -f "$cand" ]; then BB="$cand"; break; fi
+          done
           test -n "$BB"
           cp "$BB" work/tools/busybox
           chmod 755 work/tools/busybox work/tools/wdping work/tools/lm36273on work/tools/rxfile
-          file work/tools/*
+          for t in busybox wdping lm36273on rxfile; do
+            file "work/tools/${t}" | tee /dev/stderr | grep -q 'ELF 64-bit LSB executable, ARM aarch64'
+          done
+          test "$(stat -c%s work/tools/busybox)" -gt 500000
           ls -lh work/tools/
 
       - name: Pack initramfs and 64 MiB Android boot.img
