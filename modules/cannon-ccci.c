@@ -383,6 +383,13 @@ module_param(vpa_uv, uint, 0444);
 static bool enable_rf_fe;
 module_param(enable_rf_fe, bool, 0444);
 static struct regulator *vpa_reg;
+static bool vpa_on;
+static int vpa_on_set(const char *val, const struct kernel_param *kp);
+static const struct kernel_param_ops vpa_on_ops = {
+	.set = vpa_on_set,
+	.get = param_get_bool,
+};
+module_param_cb(vpa_on, &vpa_on_ops, &vpa_on, 0644);
 static struct regulator *rf_fe_regs[3];
 static const char * const rf_fe_names[3] = { "vfe28", "vrf18", "vrfck_1" };
 
@@ -1117,6 +1124,28 @@ static struct regulator *enable_rail_uv(const char *name, unsigned int uv)
 		return NULL;
 	}
 	return reg;
+}
+
+static int vpa_on_set(const char *val, const struct kernel_param *kp)
+{
+	bool old = vpa_on;
+	int ret = param_set_bool(val, kp);
+
+	if (ret)
+		return ret;
+	if (vpa_on == old)
+		return 0;
+	if (vpa_on) {
+		if (!vpa_reg)
+			vpa_reg = enable_rail_uv("vpa", vpa_uv);
+		if (!vpa_reg)
+			return -EIO;
+	} else if (vpa_reg) {
+		regulator_disable(vpa_reg);
+		regulator_put(vpa_reg);
+		vpa_reg = NULL;
+	}
+	return 0;
 }
 
 static void append_rt(u8 **cur, struct ccci_runtime_feature *rf, const void *data)
