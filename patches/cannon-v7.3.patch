@@ -1642,7 +1642,7 @@
 
 --- a/drivers/input/touchscreen/focaltech-ft8720.c
 +++ b/drivers/input/touchscreen/focaltech-ft8720.c
-@@ -0,0 +1,780 @@
+@@ -0,0 +1,885 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal mainline SPI touchscreen driver for the FocalTech FT8720M
@@ -1672,8 +1672,11 @@
 +#include <linux/regulator/consumer.h>
 +#include <linux/slab.h>
 +#include <linux/spi/spi.h>
++#include <linux/spinlock.h>
 +
 +#define FTS_REG_CHIP_ID		0xa3
++#define FTS_REG_POWER_MODE	0xa5
++#define FTS_REG_POWER_MODE_SLEEP	0x03
 +#define FTS_REG_FW_VER		0xa6
 +#define FTS_REG_TOUCH_DATA	0x01
 +
@@ -1733,6 +1736,12 @@
 +	struct regulator *vtouch;
 +	struct mutex bus_lock;
 +	struct mutex report_lock;
++	struct mutex pm_lock;
++	struct mutex irq_lock;
++	spinlock_t state_lock;
++	bool want_on;
++	bool suspended;
++	bool irq_disabled;
 +	u8 txbuf[SPI_BUF_LENGTH];
 +	u8 rxbuf[SPI_BUF_LENGTH];
 +	u8 point_buf[128];
@@ -1742,7 +1751,7 @@
 +	int err_cnt;
 +	int bad_hdr_cnt;
 +	struct notifier_block panel_nb;
-+	struct work_struct recover_work;
++	struct work_struct pm_work;
 +};
 +
 +extern int j22_panel_register_notifier(struct notifier_block *nb);
@@ -2114,48 +2123,139 @@
 +	fts_release_all_slots(ts);
 +}
 +
-+static void fts_recover_work_fn(struct work_struct *work)
++static void fts_irq_disable_nosync_safe(struct fts_ts *ts)
 +{
-+	struct fts_ts *ts = container_of(work, struct fts_ts, recover_work);
++	mutex_lock(&ts->irq_lock);
++	if (!ts->irq_disabled) {
++		disable_irq_nosync(ts->spi->irq);
++		ts->irq_disabled = true;
++	}
++	mutex_unlock(&ts->irq_lock);
++}
++
++static void fts_irq_enable_safe(struct fts_ts *ts)
++{
++	mutex_lock(&ts->irq_lock);
++	if (ts->irq_disabled) {
++		enable_irq(ts->spi->irq);
++		ts->irq_disabled = false;
++	}
++	mutex_unlock(&ts->irq_lock);
++}
++
++static void fts_pm_work_fn(struct work_struct *work)
++{
++	struct fts_ts *ts = container_of(work, struct fts_ts, pm_work);
 +	const struct firmware *fw = NULL;
++	unsigned long flags;
++	bool want_on;
++	u8 cmd[2];
 +	u8 id = 0;
-+	int ret, i;
++	int ret = 0, i;
 +
-+	fts_release_all_slots(ts);
-+	ret = fts_read_v2(ts, FTS_REG_CHIP_ID, &id, 1);
-+	if (ret == 0 && id == 0x87)
-+		return;
++	mutex_lock(&ts->pm_lock);
++	for (;;) {
++		spin_lock_irqsave(&ts->state_lock, flags);
++		want_on = ts->want_on;
++		spin_unlock_irqrestore(&ts->state_lock, flags);
 +
-+	dev_warn(&ts->spi->dev, "FT8720M chip check failed on wake (id=%#x ret=%d), recovering\n", id, ret);
-+	ret = firmware_request_nowarn(&fw, "focaltech_ts_fw_xinli3th.bin", &ts->spi->dev);
-+	if (ret)
-+		ret = firmware_request_nowarn(&fw, "focaltech_ts_fw_xinli.bin", &ts->spi->dev);
-+	if (ret == 0) {
-+		ret = fts_fw_download_ft8720m(ts, fw->data, fw->size);
-+		release_firmware(fw);
-+		if (ret == 0) {
-+			for (i = 0; i < 20; i++) {
-+				id = 0;
-+				if (fts_read_v2(ts, FTS_REG_CHIP_ID, &id, 1) == 0 && id == 0x87) {
-+					dev_info(&ts->spi->dev, "FT8720M recovered to app mode\n");
++		if (!want_on && !ts->suspended) {
++			fts_irq_disable_nosync_safe(ts);
++			synchronize_irq(ts->spi->irq);
++			fts_release_all_slots(ts);
++			cmd[0] = FTS_REG_POWER_MODE;
++			cmd[1] = FTS_REG_POWER_MODE_SLEEP;
++			ret = fts_write_v2(ts, cmd, 2);
++			if (ret)
++				dev_warn(&ts->spi->dev, "FT8720M sleep cmd failed: %d\n", ret);
++			else
++				dev_info(&ts->spi->dev, "FT8720M suspended (IRQ disabled)\n");
++			ts->err_cnt = 0;
++			ts->bad_hdr_cnt = 0;
++			ts->suspended = true;
++			continue;
++		}
++
++		if (want_on && ts->suspended) {
++			fts_release_all_slots(ts);
++			/*
++			 * Hardware reset exits sleep mode and recalibrates the
++			 * in-cell capacitive baseline after pocket/temperature drift.
++			 */
++			fts_reset(ts);
++			msleep(100);
++			id = 0;
++			for (i = 0; i < 15; i++) {
++				ret = fts_read_v2(ts, FTS_REG_CHIP_ID, &id, 1);
++				if (ret == 0 && id == 0x87)
 +					break;
-+				}
 +				msleep(10);
 +			}
-+		} else {
-+			dev_err(&ts->spi->dev, "FT8720M recovery fw download failed: %d\n", ret);
++			if (id != 0x87) {
++				dev_warn(&ts->spi->dev,
++					 "FT8720M did not self-boot on wake (id=%#x ret=%d), reloading fw\n",
++					 id, ret);
++				ret = firmware_request_nowarn(&fw, "focaltech_ts_fw_xinli3th.bin",
++							      &ts->spi->dev);
++				if (ret)
++					ret = firmware_request_nowarn(&fw, "focaltech_ts_fw_xinli.bin",
++								      &ts->spi->dev);
++				if (ret == 0) {
++					ret = fts_fw_download_ft8720m(ts, fw->data, fw->size);
++					release_firmware(fw);
++					if (ret == 0) {
++						for (i = 0; i < 20; i++) {
++							id = 0;
++							if (fts_read_v2(ts, FTS_REG_CHIP_ID, &id, 1) == 0 &&
++							    id == 0x87) {
++								dev_info(&ts->spi->dev,
++									 "FT8720M recovered to app mode\n");
++								break;
++							}
++							msleep(10);
++						}
++					} else {
++						dev_err(&ts->spi->dev,
++							"FT8720M recovery fw download failed: %d\n", ret);
++					}
++				}
++			}
++			ts->err_cnt = 0;
++			ts->bad_hdr_cnt = 0;
++			fts_release_all_slots(ts);
++			ts->suspended = false;
++			spin_lock_irqsave(&ts->state_lock, flags);
++			want_on = ts->want_on;
++			spin_unlock_irqrestore(&ts->state_lock, flags);
++			if (want_on) {
++				fts_irq_enable_safe(ts);
++				dev_info(&ts->spi->dev, "FT8720M resumed (id=%#x)\n", id);
++			}
++			continue;
 +		}
++
++		/* Handle rapid blank->wake before suspend path ran. */
++		if (want_on && !ts->suspended)
++			fts_irq_enable_safe(ts);
++		break;
 +	}
-+	fts_release_all_slots(ts);
++	mutex_unlock(&ts->pm_lock);
 +}
 +
 +static int fts_panel_notifier_cb(struct notifier_block *nb, unsigned long event, void *data)
 +{
 +	struct fts_ts *ts = container_of(nb, struct fts_ts, panel_nb);
++	unsigned long flags;
 +
-+	fts_release_all_slots(ts);
-+	if (event == 1)
-+		schedule_work(&ts->recover_work);
++	spin_lock_irqsave(&ts->state_lock, flags);
++	ts->want_on = (event == 1);
++	spin_unlock_irqrestore(&ts->state_lock, flags);
++
++	if (event == 0) {
++		fts_irq_disable_nosync_safe(ts);
++		fts_release_all_slots(ts);
++	}
++	schedule_work(&ts->pm_work);
 +	return NOTIFY_OK;
 +}
 +
@@ -2164,7 +2264,8 @@
 +	struct fts_ts *ts = data;
 +
 +	j22_panel_unregister_notifier(&ts->panel_nb);
-+	cancel_work_sync(&ts->recover_work);
++	cancel_work_sync(&ts->pm_work);
++	fts_irq_enable_safe(ts);
 +}
 +
 +static void fts_report(struct fts_ts *ts)
@@ -2277,6 +2378,10 @@
 +	ts->max_touch = FTS_MAX_POINTS;
 +	mutex_init(&ts->bus_lock);
 +	mutex_init(&ts->report_lock);
++	mutex_init(&ts->pm_lock);
++	mutex_init(&ts->irq_lock);
++	spin_lock_init(&ts->state_lock);
++	ts->want_on = true;
 +	spi_set_drvdata(spi, ts);
 +
 +	spi->mode = SPI_MODE_0;
@@ -2398,7 +2503,7 @@
 +	if (ret)
 +		return dev_err_probe(dev, ret, "failed to request irq %d\n", spi->irq);
 +
-+	INIT_WORK(&ts->recover_work, fts_recover_work_fn);
++	INIT_WORK(&ts->pm_work, fts_pm_work_fn);
 +	ts->panel_nb.notifier_call = fts_panel_notifier_cb;
 +	if (j22_panel_register_notifier(&ts->panel_nb) == 0)
 +		devm_add_action_or_reset(dev, fts_panel_nb_remove, ts);

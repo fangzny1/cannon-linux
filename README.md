@@ -24,7 +24,7 @@ This repository is a small patchset (`30` files) on top of existing community wo
 | Display (`j22_43_03_0c,vdo`, 1080×2340@60Hz) | Working | Native MIPI-DSI video mode |
 | GPU (Panfrost / Mali-G57) | Working | `DRIVER_SYNCOBJ_TIMELINE` enabled for Droidloom |
 | Backlight (`LM36273`) & DPMS | Working | Linked to DRM panel blank/unblank |
-| Touchscreen (`FT8720M` over SPI) | Working | Firmware loaded from `/lib/firmware/focaltech_ts_fw_xinli3th.bin` (not included here); ghost-touch/suspend polish tracked |
+| Touchscreen (`FT8720M` over SPI) | Working | Firmware loaded from `/lib/firmware/focaltech_ts_fw_xinli3th.bin` (not included here); sleeps (`0xA5=0x03`) with IRQ disabled on blank and resets to recalibrate baseline on wake |
 | Memory & ZRAM | Working | `~5.42 GiB` visible (unused `zmc-default` removed) + `zstd` ZRAM |
 | Wi-Fi & Hotspot (`gen4m` + `iwd` / `hostapd`) | Working | Concurrent STA+AP supported; `BBR` + `fq` + `TCPMSS` enabled |
 | Bluetooth | Working | Powered via `mtk-consys` |
