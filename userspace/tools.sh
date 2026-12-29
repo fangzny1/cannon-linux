@@ -524,17 +524,37 @@ ssh_cmd() {
     esac
 }
 
+usb_cmd() {
+    if [ ! -x /usr/local/bin/cannon-usb-gadget ]; then
+        echo "未找到 /usr/local/bin/cannon-usb-gadget"
+        return 1
+    fi
+    case "${1:-status}" in
+        status|"")     /usr/local/bin/cannon-usb-gadget status ;;
+        serial)        /usr/local/bin/cannon-usb-gadget serial ;;
+        composite|rndis) /usr/local/bin/cannon-usb-gadget composite ;;
+        share)         shift; /usr/local/bin/cannon-usb-gadget share "$@" ;;
+        boot)          /usr/local/bin/cannon-usb-gadget boot ;;
+        *)
+            echo "用法: tools usb {status|serial|composite|share on|share off}"
+            return 1
+            ;;
+    esac
+}
+
 menu() {
     while true; do
         echo ""
         ssh_status
         hs_status
+        [ -x /usr/local/bin/cannon-usb-gadget ] && echo "USB: $(cat /etc/cannon-usb-mode 2>/dev/null || echo serial) (共享: $(cat /etc/cannon-usb-share 2>/dev/null || echo off))"
         echo "----------------"
         echo "1) 开启 SSH         2) 关闭 SSH        3) 重启 SSH"
         echo "4) 开启 SSH 自启    5) 关闭 SSH 自启   6) 改 root 密码"
         echo "7) 开启热点         8) 关闭热点        9) 重启热点"
         echo "10) 切 2.4GHz 热点  11) 切 5GHz 热点   12) 设置热点名称/密码"
         echo "13) 预约重启开热点  14) 热点自启开关   15) 立即重启(带临时热点)"
+        echo "17) USB 复合网卡    18) USB 纯串口     19) USB 网络共享开关"
         if [ -x /usr/local/bin/v2ray ]; then
             echo "16) v2ray 开关"
         fi
@@ -580,6 +600,15 @@ menu() {
                 reboot -f >/dev/null 2>&1 || echo b > /proc/sysrq-trigger
                 ;;
             16) [ -x /usr/local/bin/v2ray ] && /usr/local/bin/v2ray ;;
+            17) usb_cmd composite ;;
+            18) usb_cmd serial ;;
+            19)
+                if [ "$(cat /etc/cannon-usb-share 2>/dev/null || echo off)" = "on" ]; then
+                    usb_cmd share off
+                else
+                    usb_cmd share on
+                fi
+                ;;
             0|q|exit) exit 0 ;;
             *) echo "无效选项" ;;
         esac
@@ -590,12 +619,14 @@ case "${1:-}" in
     "")          menu ;;
     ssh)         shift; ssh_cmd "$@" ;;
     hotspot|ap)  shift; hs_cmd "$@" ;;
+    usb)         shift; usb_cmd "$@" ;;
     v2ray)       shift; exec /usr/local/bin/v2ray "$@" ;;
     -h|--help|help)
         echo "用法:"
         echo "  tools                                          交互菜单"
         echo "  tools ssh {status|on|off|restart|enable|disable|pass}"
         echo "  tools hotspot {status|on|off|restart|enable|disable|once|reboot|adblock|band|ssid|pass|set}"
+        echo "  tools usb {status|serial|composite|share on|share off}"
         echo "  tools v2ray [on|off|status|test]"
         ;;
     *)

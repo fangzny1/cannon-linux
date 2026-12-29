@@ -92,9 +92,19 @@ if [ -x /usr/bin/pipewire ] && [ -x /usr/bin/pipewire-pulse ]; then
 fi
 [ -e /run/user/0/pulse/native ] || touch /run/user/0/pulse/native
 
+# Apply persistent network sysctl (fq + bbr + socket buffers) BEFORE bringing up wlan0
+if [ -f /etc/sysctl.d/99-cannon-net.conf ]; then
+    sysctl -p /etc/sysctl.d/99-cannon-net.conf >/dev/null 2>&1 || true
+fi
+
 # Bootstrap MT6853 CONNSYS + Wi-Fi/BT firmware, bind driver, and start iwd + bluetoothd
 if [ -x /usr/local/bin/cannon-wifi-init ]; then
     /usr/local/bin/cannon-wifi-init > /var/log/cannon-wifi.log 2>&1 &
+fi
+
+# Apply persistent USB gadget mode (composite RNDIS+ACM or single g_serial)
+if [ -x /usr/local/bin/cannon-usb-gadget ]; then
+    /usr/local/bin/cannon-usb-gadget boot >> /var/log/cannon-usb.log 2>&1 &
 fi
 
 # Start OpenSSH server for convenient Wi-Fi SSH access (controlled by `tools ssh enable/disable`)
