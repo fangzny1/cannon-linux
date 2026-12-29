@@ -93,6 +93,12 @@ static bool release_only;
 module_param(release_only, bool, 0444);
 static bool release;
 module_param(release, bool, 0444);
+static bool do_flight_off;
+module_param(do_flight_off, bool, 0444);
+static bool do_ccif_reset;
+module_param(do_ccif_reset, bool, 0444);
+static bool do_power_cycle;
+module_param(do_power_cycle, bool, 0444);
 static bool skip_ccif_clear;
 module_param(skip_ccif_clear, bool, 0444);
 static bool keep_flight = true;
@@ -534,7 +540,8 @@ static int __init cannon_md_loader_init(void)
 		/*
 		 * Use stock Xiaomi LK's already-loaded, EMI-MPU-locked MD1
 		 * state directly: verify BROM ready, ensure clocks/bus/vrfdig,
-		 * optionally release (cmd=0), and poll CCIF for HS1.
+		 * optionally flight-off / CCIF reset / power-cycle (without
+		 * reloading md1img), release (cmd=0), and poll CCIF for HS1.
 		 */
 		arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL,
 			      CCCI_SECURE_POWER_CONFIG, 3,
@@ -553,7 +560,15 @@ static int __init cannon_md_loader_init(void)
 		pr_info("cannon-md-loader: release_only pre: pwr_sta=%08lx con=%08lx buck=%08lx prot=%08lx vdnr=%08lx\n",
 			md_pwr_status, md1_pwr_con, md_ext_buck_iso,
 			prot_before, vdnr_before);
-		if (!(md_pwr_status & BIT(0))) {
+		if (do_power_cycle) {
+			set_flight_mode(1);
+			if (!md1_power_off(spm, infra)) {
+				pr_err("cannon-md-loader: md1_power_off timeout\n");
+				ret = -ETIMEDOUT;
+				goto out;
+			}
+			msleep(20);
+		} else if (!(md_pwr_status & BIT(0))) {
 			pr_err("cannon-md-loader: MD1 MTCMOS is OFF; refusing release_only\n");
 			ret = -ENODEV;
 			goto out;
@@ -596,9 +611,10 @@ static int __init cannon_md_loader_init(void)
 	vdnr_after = readl(infra + INFRA_MD_VDNR_STA);
 
 	if (!skip_ccif_clear) {
-		if (!release_only) {
+		if (!release_only || do_ccif_reset) {
 			writel(BIT(7) | BIT(8), infra + INFRA_CCIF_RESET0);
 			writel(BIT(7) | BIT(8), infra + INFRA_CCIF_RESET1);
+			usleep_range(100, 200);
 		}
 		for (i = 0; i < CCIF_SRAM_SIZE / sizeof(u32); i++) {
 			writel(0, ccif_ap + CCIF_CHDATA + i * sizeof(u32));
@@ -612,7 +628,19 @@ static int __init cannon_md_loader_init(void)
 		goto out;
 	}
 
-	if (!release_only) {
+	if (release_only) {
+		if (do_flight_off)
+			set_flight_mode(MD_FLIGHT_MODE_OFF);
+		if (do_power_cycle) {
+			power_ok = md1_power_on(spm);
+			pr_info("cannon-md-loader: power_cycle on=%d con=%08lx buck=%08lx sta=%08lx\n",
+				power_ok, md1_pwr_con, md_ext_buck_iso, md_pwr_status);
+			if (!power_ok) {
+				ret = -ETIMEDOUT;
+				goto out;
+			}
+		}
+	} else {
 		if (!keep_flight)
 			set_flight_mode(MD_FLIGHT_MODE_OFF);
 
