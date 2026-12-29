@@ -94,7 +94,7 @@
 
 --- a/arch/arm64/boot/dts/mediatek/mt6853-cannon-memory.dtsi
 +++ b/arch/arm64/boot/dts/mediatek/mt6853-cannon-memory.dtsi
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,79 @@
 +/ {
 +	memory {
 +		device_type = "memory";
@@ -172,13 +172,7 @@
 +			alignment = <0x0 0x10000>;
 +			alloc-ranges = <0x0 0x40000000 0x0 0x60000000>;
 +		};
-+
-+		/* Protect LK-injected mblock-30-drdi_memory (384 KiB) from System RAM reclaim. */
-+		drdi_nomap_mem: drdi-nomap@97e60000 {
-+			compatible = "mediatek,drdi_memory";
-+			reg = <0x0 0x97e60000 0x0 0x60000>;
-+			no-map;
-+		};
+
 +	};
 +};
 
@@ -1022,7 +1016,7 @@
 +
 +/* SPMI PMIC MT6315 (slave 3) supplying modem/APU rails */
 +&spmi {
-+	status = "okay";
++	status = "disabled";
 +
 +	mt6315_3: pmic@3 {
 +		compatible = "mediatek,mt6315-regulator";
@@ -3103,6 +3097,26 @@
  /* MFGCFG */
  #define CLK_MFG_BG3D			0
 
+--- a/drivers/of/of_reserved_mem.c
++++ b/drivers/of/of_reserved_mem.c
+@@ -158,6 +158,8 @@
+ 			uname, len);
+ 
+ 	nomap = of_get_flat_dt_prop(node, "no-map", NULL) != NULL;
++	if (!nomap && of_flat_dt_is_compatible(node, "mediatek,drdi_memory"))
++		nomap = true;
+ 
+ 	err = fdt_validate_reserved_mem_node(node, NULL);
+ 	if (err && err != -ENODEV)
+@@ -651,6 +653,8 @@
+ 	rmem->size = size;
+ 
+ 	nomap = of_get_flat_dt_prop(node, "no-map", NULL) != NULL;
++	if (!nomap && of_flat_dt_is_compatible(node, "mediatek,drdi_memory"))
++		nomap = true;
+ 
+ 	err = __reserved_mem_init_node(rmem, node);
+ 	if (err != 0 && err != -ENODEV) {
 --- a/sound/soc/codecs/aw87339.c
 +++ b/sound/soc/codecs/aw87339.c
 @@ -1,52 +1,123 @@
