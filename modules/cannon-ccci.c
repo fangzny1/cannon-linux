@@ -160,6 +160,11 @@
 #define C_MD_BASE		0x48000000U
 #define CCB_DATA_MD_BASE	0x48900000U
 #define CCB_DATA_SIZE		0x04000000U
+#define MD_CONSYS_MD_BASE	0x48000000U
+#define MD_CONSYS_SIZE		0x00180000U
+#define NVRAM_CACHE_AP_BASE	0x88180000UL
+#define NVRAM_CACHE_MD_BASE	0x48180000U
+#define NVRAM_CACHE_SIZE	0x00700000U
 #define WIFI_PROXY_MD_BASE	0x40800000U
 #define WIFI_PROXY_SIZE		0x00010000U
 
@@ -1238,10 +1243,20 @@ static u32 build_runtime_data(const struct md_query_ap_feature *md_f)
 				rf.data_len = sizeof(me);
 				payload = &me;
 				break;
+			case F_MD_CONSYS_SMEM:
+				shm.addr = MD_CONSYS_MD_BASE;
+				shm.size = MD_CONSYS_SIZE;
+				rf.data_len = sizeof(shm);
+				payload = &shm;
+				break;
+			case F_NVRAM_CACHE_SMEM:
+				shm.addr = NVRAM_CACHE_MD_BASE;
+				shm.size = NVRAM_CACHE_SIZE;
+				rf.data_len = sizeof(shm);
+				payload = &shm;
+				break;
 			case F_DHL_RAW_SMEM:
 			case F_LWA_SMEM:
-			case F_MD_CONSYS_SMEM:
-			case F_NVRAM_CACHE_SMEM:
 				rf.data_len = sizeof(shm);
 				payload = &shm;
 				break;
@@ -1431,6 +1446,14 @@ static int __init cannon_ccci_init(void)
 	}
 
 	smem_zero_words(smem_va, SMEM_BLOCK_SIZE);
+	{
+		void *nvc = memremap(NVRAM_CACHE_AP_BASE, NVRAM_CACHE_SIZE, MEMREMAP_WC);
+
+		if (nvc) {
+			smem_zero_words(nvc, NVRAM_CACHE_SIZE);
+			memunmap(nvc);
+		}
+	}
 	init_dbm_guards();
 	ring_init_region((u8 *)smem_va + OFF_CCISM_MCU, rx_q_sz, tx_q_sz, true);
 	ring_init_region((u8 *)smem_va + OFF_CCISM_MCU_EXP, rx_exp_sz, tx_exp_sz, false);
@@ -1439,7 +1462,7 @@ static int __init cannon_ccci_init(void)
 	if (do_power_cycle) {
 		set_flight_mode(MD_FLIGHT_MODE_ON);
 		md1_power_off(spm_va);
-		msleep(50);
+		msleep(200);
 	}
 
 	writel(readl(top_va) & ~(BIT(8) | BIT(9)), top_va);
@@ -1462,6 +1485,8 @@ static int __init cannon_ccci_init(void)
 		writel(BIT(7) | BIT(8), infra_va + INFRA_CCIF_RESET1);
 		usleep_range(100, 200);
 	}
+	writel(0xFFFFFFFFU, ccif_ap_va + CCIF_ACK);
+	writel(0xFFFFFFFFU, ccif_md_va + CCIF_ACK);
 	for (i = 0; i < CCIF_SRAM_SIZE / 4U; i++) {
 		writel(0, ccif_ap_va + CCIF_CHDATA + i * 4U);
 		writel(0, ccif_md_va + CCIF_CHDATA + i * 4U);
