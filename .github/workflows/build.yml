@@ -1,0 +1,139 @@
+name: Build cannon Linux 7.3 boot image
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish boot.img as a GitHub pre-release"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Tag name when publishing release"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: mt6853-mainline/linux
+  UPSTREAM_COMMIT: a2c1f8d119fda19741930d655a9db241f61ffc9f
+  BUSYBOX_DEB_URL: https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.37.0-6+b10_arm64.deb
+  DTB_NAME: mediatek/mt6853-xiaomi-cannon-runtime.dtb
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Install build dependencies (LLVM 19 + kbuild tools)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison ccache curl dpkg flex gcc g++ libssl-dev libelf-dev \
+            libncurses-dev make pahole patch python3 rsync xz-utils zlib1g-dev \
+            clang-19 lld-19 llvm-19
+          clang-19 --version
+
+      - name: Download pinned upstream kernel tarball
+        run: |
+          mkdir -p work/src work/out work/tools
+          curl -fsSL --retry 3 \
+            "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${UPSTREAM_COMMIT}" \
+            -o work/linux.tar.gz
+          tar -xzf work/linux.tar.gz -C work/src --strip-components=1
+          rm -f work/linux.tar.gz
+
+      - name: Apply cannon patches
+        run: |
+          patch -d work/src -p1 --batch --forward < patches/cannon-v7.3.patch
+
+      - name: Configure and cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-cannon-7.3-${{ hashFiles('config/cannon.config', 'patches/cannon-v7.3.patch') }}
+          restore-keys: |
+            ccache-cannon-7.3-
+
+      - name: Build kernel Image and DTB
+        run: |
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          export CCACHE_MAXSIZE=2G
+          export ARCH=arm64
+          export LLVM=-19
+          export KBUILD_BUILD_USER=cannon
+          export KBUILD_BUILD_HOST=github-actions
+
+          KCONFIG_ALLCONFIG="$PWD/config/cannon.config" \
+            make -C work/src O="$PWD/work/build" allnoconfig >/dev/null
+          make -C work/src O="$PWD/work/build" olddefconfig >/dev/null
+
+          grep -E 'CONFIG_ARCH_MEDIATEK|CONFIG_DRM_PANFROST|CONFIG_TCP_CONG_BBR|CONFIG_TOUCHSCREEN_FOCALTECH_FT8720|CONFIG_DRM_PANEL_J22_43_03_0C_VDO|CONFIG_BACKLIGHT_LM36273' \
+            work/build/.config || true
+
+          make -C work/src O="$PWD/work/build" \
+            CC="ccache clang-19" \
+            -j"$(nproc)" Image "${DTB_NAME}"
+
+          cp work/build/arch/arm64/boot/Image work/out/Image
+          cp "work/build/arch/arm64/boot/dts/${DTB_NAME}" work/out/cannon-rt.dtb
+          ccache -s || true
+
+      - name: Build freestanding initramfs helpers and fetch arm64 busybox
+        run: |
+          for tool in wdping lm36273on rxfile; do
+            clang-19 --target=aarch64-linux-gnu -nostdlib -static -O2 \
+              -ffreestanding -fno-stack-protector -fno-builtin \
+              -o "work/tools/${tool}" "initramfs/${tool}.c"
+          done
+          curl -fsSL --retry 3 -o work/busybox.deb "${BUSYBOX_DEB_URL}"
+          dpkg-deb -x work/busybox.deb work/bb-extract
+          cp work/bb-extract/usr/bin/busybox work/tools/busybox
+          chmod 755 work/tools/busybox work/tools/wdping work/tools/lm36273on work/tools/rxfile
+          ls -lh work/tools/
+
+      - name: Pack initramfs and 64 MiB Android boot.img
+        run: |
+          python3 tools/make_initramfs.py \
+            work/tools initramfs/rt-init-persist work/out/initramfs-persist.cpio.gz
+          python3 tools/pack_boot_image.py \
+            work/out/Image work/out/cannon-rt.dtb \
+            work/out/initramfs-persist.cpio.gz work/out/cannon-boot.img
+          (cd work/out && sha256sum Image cannon-rt.dtb initramfs-persist.cpio.gz cannon-boot.img | tee SHA256SUMS.txt)
+          ls -lh work/out/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cannon-linux-7.3-boot
+          path: |
+            work/out/Image
+            work/out/cannon-rt.dtb
+            work/out/initramfs-persist.cpio.gz
+            work/out/cannon-boot.img
+            work/out/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish pre-release (optional)
+        if: github.event_name == 'workflow_dispatch' && inputs.create_release && inputs.release_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          prerelease: true
+          generate_release_notes: true
+          files: |
+            work/out/cannon-boot.img
+            work/out/cannon-rt.dtb
+            work/out/SHA256SUMS.txt

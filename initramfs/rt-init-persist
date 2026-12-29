@@ -1,0 +1,110 @@
+#!/bin/busybox sh
+# Persistent init: mount the ext4 rootfs on UFS userdata and switch_root into it.
+K=/dev/kmsg
+say() { echo "CANNON-RT: $*" > $K 2>/dev/null; echo "CANNON-RT: $*"; }
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+/bin/busybox --install -s /bin 2>/dev/null
+
+mount -t devtmpfs dev /dev 2>/dev/null
+mkdir -p /proc /sys /dev/pts /tmp /run /sys/kernel/config /sys/fs/pstore /newroot
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sys /sys 2>/dev/null
+mount -t devpts devpts /dev/pts 2>/dev/null
+mount -t tmpfs tmpfs /tmp 2>/dev/null
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+
+# Configure LCD bias/backlight (LM36273 on i2c7 @0x11) before the panel DCS init.
+if [ -x /bin/lm36273on ]; then
+    /bin/lm36273on > /dev/kmsg 2>&1
+    say "lm36273 configured"
+fi
+
+# Keep the MTK hardware watchdog (31 s) alive from userspace.
+if [ -x /bin/wdping ]; then
+    /bin/wdping &
+    say "wdping started"
+elif [ -c /dev/watchdog0 ]; then
+    ( exec 3>/dev/watchdog0; while true; do echo 1 >&3; sleep 4; done ) &
+    say "watchdog kicker started"
+else
+    say "no /dev/watchdog0"
+fi
+
+say "init start $(uname -r) $(uname -m)"
+MODEL=$(cat /sys/firmware/devicetree/base/model 2>/dev/null | tr -d '\000')
+say "dt model: $MODEL"
+
+# Wait for the UFS userdata partition (PARTNAME=userdata).  UFS probes
+# asynchronously and can take a few seconds.
+UD=""
+i=0
+while [ $i -lt 300 ]; do
+    for u in /sys/class/block/*/uevent; do
+        [ -f "$u" ] || continue
+        if grep -q "^PARTNAME=userdata$" "$u" 2>/dev/null; then
+            UD=/dev/$(basename $(dirname "$u"))
+            break
+        fi
+    done
+    [ -n "$UD" ] && [ -b "$UD" ] && break
+    [ $((i % 20)) -eq 0 ] && say "waiting for userdata (${i}00ms)"
+    sleep 0.1
+    i=$((i+1))
+done
+say "userdata lookup done: UD=$UD"
+
+if [ -n "$UD" ] && [ -b "$UD" ]; then
+    say "userdata at $UD"
+    if mount -t ext4 -o rw,noatime "$UD" /newroot; then
+        say "userdata mounted"
+        if [ -x /newroot/root/boot.sh ]; then
+            if [ -x /bin/rxfile ] && [ ! -x /newroot/usr/local/bin/rxfile ]; then
+                /bin/busybox mkdir -p /newroot/usr/local/bin 2>/dev/null
+                /bin/busybox cp /bin/rxfile /newroot/usr/local/bin/rxfile 2>/dev/null
+                /bin/busybox chmod 755 /newroot/usr/local/bin/rxfile 2>/dev/null
+            fi
+            if [ -x /bin/wdping ] && [ ! -x /newroot/usr/local/bin/wdping ]; then
+                /bin/busybox mkdir -p /newroot/usr/local/bin 2>/dev/null
+                /bin/busybox cp /bin/wdping /newroot/usr/local/bin/wdping 2>/dev/null
+                /bin/busybox chmod 755 /newroot/usr/local/bin/wdping 2>/dev/null
+            fi
+            say "switch_root into $UD"
+            umount /sys/fs/pstore 2>/dev/null || true
+            umount /tmp 2>/dev/null || true
+            umount /dev/pts 2>/dev/null || true
+            umount /sys 2>/dev/null || true
+            umount /proc 2>/dev/null || true
+            mount --move /dev /newroot/dev 2>/dev/null || umount -l /dev 2>/dev/null || true
+            exec /bin/busybox switch_root /newroot /root/boot.sh
+            say "switch_root failed, falling back to chroot"
+            exec chroot /newroot /root/boot.sh
+        fi
+        say "no /newroot/root/boot.sh"
+        umount /newroot
+    else
+        say "userdata mount failed"
+    fi
+else
+    say "userdata partition not found"
+fi
+
+# Fallback: serial shell on ttyGS0
+i=0
+while [ $i -lt 50 ]; do
+    [ -c /dev/ttyGS0 ] && break
+    sleep 0.2
+    i=$((i+1))
+done
+
+if [ -c /dev/ttyGS0 ]; then
+    say "ttyGS0 ready, starting rescue shell"
+    while true; do
+        setsid sh -c 'exec sh -i < /dev/ttyGS0 > /dev/ttyGS0 2>&1'
+        say "shell exited, restarting"
+        sleep 1
+    done
+else
+    say "no ttyGS0 after wait; sleeping"
+    while true; do sleep 30; say "alive"; done
+fi
