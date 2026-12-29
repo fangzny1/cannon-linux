@@ -3283,7 +3283,7 @@
 +static int aw87519_gain_get(struct snd_kcontrol *kcontrol,
 +			    struct snd_ctl_elem_value *ucontrol)
 +{
-+	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct snd_soc_component *component = snd_soc_kcontrol_to_component(kcontrol);
 +	struct aw87339_priv *priv = snd_soc_component_get_drvdata(component);
 +
 +	mutex_lock(&priv->lock);
@@ -3295,7 +3295,7 @@
 +static int aw87519_gain_put(struct snd_kcontrol *kcontrol,
 +			    struct snd_ctl_elem_value *ucontrol)
 +{
-+	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct snd_soc_component *component = snd_soc_kcontrol_to_component(kcontrol);
 +	struct aw87339_priv *priv = snd_soc_component_get_drvdata(component);
 +	long val = ucontrol->value.integer.value[0];
 +	int ret = 0;
