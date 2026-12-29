@@ -388,6 +388,10 @@ static unsigned int vpa_uv = 3300000;
 module_param(vpa_uv, uint, 0444);
 static bool enable_rf_fe;
 module_param(enable_rf_fe, bool, 0444);
+static bool enable_vmodem;
+module_param(enable_vmodem, bool, 0444);
+static bool srclken_rf_fpm;
+module_param(srclken_rf_fpm, bool, 0444);
 static struct regulator *vpa_reg;
 static bool vpa_on;
 static int vpa_on_set(const char *val, const struct kernel_param *kp);
@@ -396,8 +400,11 @@ static const struct kernel_param_ops vpa_on_ops = {
 	.get = param_get_bool,
 };
 module_param_cb(vpa_on, &vpa_on_ops, &vpa_on, 0644);
-static struct regulator *rf_fe_regs[3];
-static const char * const rf_fe_names[3] = { "vfe28", "vrf18", "vrfck_1" };
+static struct regulator *rf_fe_regs[7];
+static const char * const rf_fe_names[7] = {
+	"vfe28", "vrf18", "vrfck_1", "vbbck", "va09", "vrf12", "vmodem"
+};
+static struct regulator *vmodem_reg;
 
 /* Status parameters */
 static bool hs1_seen;
@@ -1219,7 +1226,7 @@ static struct regulator *enable_rail_uv(const char *name, unsigned int uv)
 	}
 	if (uv)
 		ret = regulator_set_voltage(reg, uv, uv);
-	if (!ret && !regulator_is_enabled(reg))
+	if (!ret)
 		ret = regulator_enable(reg);
 	pr_info("cannon-ccci: rail %s uv=%d en=%d ret=%d\n",
 		name, regulator_get_voltage(reg), regulator_is_enabled(reg), ret);
@@ -1612,10 +1619,15 @@ static void cleanup_all(void)
 		regulator_put(vpa_reg);
 		vpa_reg = NULL;
 	}
+	if (vmodem_reg) {
+		regulator_disable(vmodem_reg);
+		regulator_put(vmodem_reg);
+		vmodem_reg = NULL;
+	}
 	{
 		int k;
 
-		for (k = 0; k < 3; k++) {
+		for (k = 0; k < ARRAY_SIZE(rf_fe_regs); k++) {
 			if (rf_fe_regs[k]) {
 				regulator_disable(rf_fe_regs[k]);
 				regulator_put(rf_fe_regs[k]);
@@ -1759,9 +1771,24 @@ static int __init cannon_ccci_init(void)
 		vsim2_reg = enable_vsim_rail("vsim2");
 	if (enable_vpa)
 		vpa_reg = enable_rail_uv("vpa", vpa_uv);
+	if (enable_vmodem)
+		vmodem_reg = enable_rail_uv("vmodem", 0);
 	if (enable_rf_fe) {
-		for (i = 0; i < 3; i++)
+		for (i = 0; i < ARRAY_SIZE(rf_fe_names); i++)
 			rf_fe_regs[i] = enable_rail_uv(rf_fe_names[i], 0);
+	}
+	if (srclken_rf_fpm) {
+		void __iomem *rc = ioremap(0x1000F000UL, 0x1000);
+
+		if (rc) {
+			u32 before = readl(rc + 0x824);
+			u32 after = (before & ~(0x7U << 3)) | (1U << 3) | (1U << 4);
+
+			writel(after, rc + 0x824);
+			pr_info("cannon-ccci: SRCLKEN_RC SYS_RF 0x%08x -> 0x%08x (rb=0x%08x)\n",
+				before, after, readl(rc + 0x824));
+			iounmap(rc);
+		}
 	}
 
 	if (do_flight_off)
