@@ -364,6 +364,18 @@ static unsigned int ccmni_mtu = 3440;
 module_param(ccmni_mtu, uint, 0444);
 static unsigned int rtc_32k_less;
 module_param(rtc_32k_less, uint, 0444);
+static unsigned int sbp_code;
+module_param(sbp_code, uint, 0444);
+static unsigned int rt_rat_wmid;
+module_param(rt_rat_wmid, uint, 0444);
+static unsigned int c2k_flags;
+module_param(c2k_flags, uint, 0444);
+static bool enable_vsim1;
+module_param(enable_vsim1, bool, 0444);
+static bool enable_vsim2;
+module_param(enable_vsim2, bool, 0444);
+static unsigned int vsim_uv = 1800000;
+module_param(vsim_uv, uint, 0444);
 
 /* Status parameters */
 static bool hs1_seen;
@@ -397,6 +409,8 @@ static struct task_struct *poll_task;
 static u16 tx_seq[64];
 static unsigned int logged_pkt_count;
 static u8 rx_scratch[CCCI_PKT_MAX];
+static struct regulator *vsim1_reg;
+static struct regulator *vsim2_reg;
 static struct cannon_ccci_port ports[PORT_NUM];
 
 static int queue_to_port(u32 q)
@@ -702,7 +716,7 @@ static void handle_rx_packet(u32 q, const u8 *pkt, u32 len)
 		rx_pkts[q]++;
 
 	if (q == 0 && ch == CCCI_CONTROL_RX && h->data[1] == 0 &&
-	    h->reserved == 0 && seq == 32769U) {
+	    h->reserved == 0 && !hs2_seen) {
 		hs2_seen = true;
 		pr_info("cannon-ccci: *** REAL HS2 DETECTED *** d0=%08x d1=%08x w2=%08x rsv=%08x\n",
 			h->data[0], h->data[1], h->channel_word, h->reserved);
@@ -1050,6 +1064,29 @@ static int ensure_vrfdig(void)
 	return ret;
 }
 
+static struct regulator *enable_vsim_rail(const char *name)
+{
+	struct regulator *reg;
+	int ret = 0;
+
+	reg = regulator_get(NULL, name);
+	if (IS_ERR(reg)) {
+		pr_warn("cannon-ccci: %s get failed: %ld\n", name, PTR_ERR(reg));
+		return NULL;
+	}
+	if (vsim_uv)
+		ret = regulator_set_voltage(reg, vsim_uv, vsim_uv);
+	if (!ret && !regulator_is_enabled(reg))
+		ret = regulator_enable(reg);
+	pr_info("cannon-ccci: %s uv=%d en=%d ret=%d\n",
+		name, regulator_get_voltage(reg), regulator_is_enabled(reg), ret);
+	if (ret) {
+		regulator_put(reg);
+		return NULL;
+	}
+	return reg;
+}
+
 static void append_rt(u8 **cur, struct ccci_runtime_feature *rf, const void *data)
 {
 	u32 i;
@@ -1234,11 +1271,24 @@ static u32 build_runtime_data(const struct md_query_ap_feature *md_f)
 				rf.data_len = sizeof(me);
 				payload = &me;
 				break;
+			case F_MISC_SBP_ID:
+				me.feature[0] = sbp_code;
+				me.feature[1] = rt_rat_wmid;
+				rf.data_len = sizeof(me);
+				payload = &me;
+				pr_info("cannon-ccci: MISC_INFO_SBP_ID sbp=0x%x wmid=0x%x\n",
+					sbp_code, rt_rat_wmid);
+				break;
+			case F_MISC_C2K:
+				me.feature[0] = c2k_flags;
+				rf.data_len = sizeof(me);
+				payload = &me;
+				pr_info("cannon-ccci: MISC_INFO_C2K flags=0x%x\n",
+					c2k_flags);
+				break;
 			case F_MISC_DMA_REMAP:
 			case F_MISC_RTC_32K_LESS:
 			case F_MISC_GPS_COCLOCK:
-			case F_MISC_SBP_ID:
-			case F_MISC_C2K:
 			case F_EE_AFTER_EPOF:
 				rf.data_len = sizeof(me);
 				payload = &me;
@@ -1369,6 +1419,16 @@ static void cleanup_all(void)
 		set_flight_mode(MD_FLIGHT_MODE_ON);
 		md1_power_off(spm_va);
 	}
+	if (vsim1_reg) {
+		regulator_disable(vsim1_reg);
+		regulator_put(vsim1_reg);
+		vsim1_reg = NULL;
+	}
+	if (vsim2_reg) {
+		regulator_disable(vsim2_reg);
+		regulator_put(vsim2_reg);
+		vsim2_reg = NULL;
+	}
 	if (smem_va) {
 		memunmap(smem_va);
 		smem_va = NULL;
@@ -1495,6 +1555,10 @@ static int __init cannon_ccci_init(void)
 	ret = ensure_vrfdig();
 	if (ret)
 		goto fail;
+	if (enable_vsim1)
+		vsim1_reg = enable_vsim_rail("vsim1");
+	if (enable_vsim2)
+		vsim2_reg = enable_vsim_rail("vsim2");
 
 	if (do_flight_off)
 		set_flight_mode(MD_FLIGHT_MODE_OFF);
