@@ -671,7 +671,7 @@ static void push_port_packet(int pidx, const u8 *pkt, u32 len)
 	if (kfifo_avail(&p->rx_fifo) >= need) {
 		unsigned int n1, n2;
 
-		n1 = kfifo_in(&p->rx_fifo, &len, sizeof(u32));
+		n1 = kfifo_in(&p->rx_fifo, (const u8 *)&len, sizeof(u32));
 		n2 = kfifo_in(&p->rx_fifo, pkt, len);
 		(void)n1;
 		(void)n2;
@@ -764,7 +764,7 @@ static ssize_t port_read(struct file *filp, char __user *ubuf,
 		mutex_lock(&p->rd_lock);
 		spin_lock_irqsave(&p->rx_lock, flags);
 		if (kfifo_len(&p->rx_fifo) >= sizeof(u32)) {
-			ret = kfifo_out_peek(&p->rx_fifo, &pkt_len, sizeof(u32));
+			ret = kfifo_out_peek(&p->rx_fifo, (u8 *)&pkt_len, sizeof(u32));
 			if (ret == sizeof(u32)) {
 				if (pkt_len > count) {
 					spin_unlock_irqrestore(&p->rx_lock, flags);
@@ -775,7 +775,7 @@ static ssize_t port_read(struct file *filp, char __user *ubuf,
 					u32 discard;
 					unsigned int got;
 
-					got = kfifo_out(&p->rx_fifo, &discard, sizeof(u32));
+					got = kfifo_out(&p->rx_fifo, (u8 *)&discard, sizeof(u32));
 					(void)got;
 					got = kfifo_out(&p->rx_fifo, p->rd_buf, pkt_len);
 					spin_unlock_irqrestore(&p->rx_lock, flags);
