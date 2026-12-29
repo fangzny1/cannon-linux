@@ -94,14 +94,17 @@ jobs:
       - name: Build freestanding initramfs helpers and fetch arm64 busybox
         run: |
           for tool in wdping lm36273on rxfile; do
-            clang-19 --target=aarch64-linux-gnu -nostdlib -static -O2 \
-              -ffreestanding -fno-stack-protector -fno-builtin \
+            clang-19 --target=aarch64-linux-gnu -fuse-ld=lld-19 -Wl,-e,_start \
+              -nostdlib -static -O2 -ffreestanding -fno-stack-protector -fno-builtin \
               -o "work/tools/${tool}" "initramfs/${tool}.c"
           done
           curl -fsSL --retry 3 -o work/busybox.deb "${BUSYBOX_DEB_URL}"
           dpkg-deb -x work/busybox.deb work/bb-extract
-          cp work/bb-extract/usr/bin/busybox work/tools/busybox
+          BB=$(find work/bb-extract -type f -name busybox | head -n 1)
+          test -n "$BB"
+          cp "$BB" work/tools/busybox
           chmod 755 work/tools/busybox work/tools/wdping work/tools/lm36273on work/tools/rxfile
+          file work/tools/*
           ls -lh work/tools/
 
       - name: Pack initramfs and 64 MiB Android boot.img
