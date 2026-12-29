@@ -94,7 +94,7 @@
 
 --- a/arch/arm64/boot/dts/mediatek/mt6853-cannon-memory.dtsi
 +++ b/arch/arm64/boot/dts/mediatek/mt6853-cannon-memory.dtsi
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,86 @@
 +/ {
 +	memory {
 +		device_type = "memory";
@@ -172,6 +172,13 @@
 +			alignment = <0x0 0x10000>;
 +			alloc-ranges = <0x0 0x40000000 0x0 0x60000000>;
 +		};
++
++		/* Protect LK-injected mblock-30-drdi_memory (384 KiB) from System RAM reclaim. */
++		drdi_nomap_mem: drdi-nomap@97e60000 {
++			compatible = "mediatek,drdi_memory";
++			reg = <0x0 0x97e60000 0x0 0x60000>;
++			no-map;
++		};
 +	};
 +};
 
@@ -226,7 +233,7 @@
 
 --- a/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
-@@ -0,0 +1,785 @@
+@@ -0,0 +1,827 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/dts-v1/;
 +
@@ -1012,7 +1019,48 @@
 +	clock-frequency = <100000>;
 +	status = "okay";
 +};
-
++
++/* SPMI PMIC MT6315 (slave 3) supplying modem/APU rails */
++&spmi {
++	status = "okay";
++
++	mt6315_3: pmic@3 {
++		compatible = "mediatek,mt6315-regulator";
++		reg = <0x3 0>;
++
++		regulators {
++			mt6315_3_vbuck1: vbuck1 {
++				regulator-name = "mt6315_3_vbuck1";
++				regulator-min-microvolt = <300000>;
++				regulator-max-microvolt = <1193750>;
++				regulator-enable-ramp-delay = <256>;
++				regulator-allowed-modes = <0 1 2>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			mt6315_3_vbuck3: vbuck3 {
++				regulator-name = "mt6315_3_vbuck3";
++				regulator-min-microvolt = <300000>;
++				regulator-max-microvolt = <1193750>;
++				regulator-enable-ramp-delay = <256>;
++				regulator-allowed-modes = <0 1 2>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			mt6315_3_vbuck4: vbuck4 {
++				regulator-name = "mt6315_3_vbuck4";
++				regulator-min-microvolt = <300000>;
++				regulator-max-microvolt = <1193750>;
++				regulator-enable-ramp-delay = <256>;
++				regulator-allowed-modes = <0 1 2>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++		};
++	};
++};
 --- a/arch/arm64/kernel/head.S
 +++ b/arch/arm64/kernel/head.S
 @@ -60,7 +60,7 @@

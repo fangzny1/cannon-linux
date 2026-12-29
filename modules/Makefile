@@ -1,1 +1,2 @@
 obj-m += cannon-md-probe.o
+obj-m += cannon-md-loader.o

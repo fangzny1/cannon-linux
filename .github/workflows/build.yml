@@ -91,15 +91,16 @@ jobs:
           cp "work/build/arch/arm64/boot/dts/${DTB_NAME}" work/out/cannon-rt.dtb
           ccache -s || true
 
-      - name: Build out-of-tree read-only modem probe module
+      - name: Build out-of-tree modem probe and loader modules
         run: |
           export ARCH=arm64
           export LLVM=-19
           make -C work/src O="$PWD/work/build" M="$PWD/modules" \
             CC="ccache clang-19" modules
           cp modules/cannon-md-probe.ko work/out/cannon-md-probe.ko
-          file work/out/cannon-md-probe.ko
-          ls -lh work/out/cannon-md-probe.ko
+          cp modules/cannon-md-loader.ko work/out/cannon-md-loader.ko
+          file work/out/cannon-md-probe.ko work/out/cannon-md-loader.ko
+          ls -lh work/out/cannon-md-probe.ko work/out/cannon-md-loader.ko
 
       - name: Build freestanding initramfs helpers and fetch arm64 busybox
         run: |
@@ -130,7 +131,7 @@ jobs:
           python3 tools/pack_boot_image.py \
             work/out/Image work/out/cannon-rt.dtb \
             work/out/initramfs-persist.cpio.gz work/out/cannon-boot.img
-          (cd work/out && sha256sum Image cannon-rt.dtb initramfs-persist.cpio.gz cannon-boot.img cannon-md-probe.ko | tee SHA256SUMS.txt)
+          (cd work/out && sha256sum Image cannon-rt.dtb initramfs-persist.cpio.gz cannon-boot.img cannon-md-probe.ko cannon-md-loader.ko | tee SHA256SUMS.txt)
           ls -lh work/out/
 
       - name: Upload build artifacts
@@ -143,6 +144,7 @@ jobs:
             work/out/initramfs-persist.cpio.gz
             work/out/cannon-boot.img
             work/out/cannon-md-probe.ko
+            work/out/cannon-md-loader.ko
             work/out/SHA256SUMS.txt
           retention-days: 30
 
