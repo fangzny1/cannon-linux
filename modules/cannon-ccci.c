@@ -1382,6 +1382,7 @@ static void cleanup_all(void)
 
 static int __init cannon_ccci_init(void)
 {
+	const char *cmdline;
 	struct ccci_header dl_hdr = {};
 	struct md_query_ap_feature md_f = {};
 	struct arm_smccc_res res = {};
@@ -1402,7 +1403,8 @@ static int __init cannon_ccci_init(void)
 	if (!of_machine_is_compatible("xiaomi,cannon") ||
 	    !of_machine_is_compatible("mediatek,mt6853"))
 		return -ENODEV;
-	if (!match_target_serial(saved_command_line))
+	if (!of_chosen || of_property_read_string(of_chosen, "bootargs", &cmdline) ||
+	    !match_target_serial(cmdline))
 		return -EPERM;
 	if (smem_block_base < NC_SMEM_BASE ||
 	    smem_block_base + SMEM_BLOCK_MAP_SIZE > NC_SMEM_BASE + NC_SMEM_SIZE)
