@@ -139,7 +139,7 @@ static void smc_ccci_ro(unsigned long cmd, unsigned long out[4])
 static int __init cannon_md_probe_init(void)
 {
 	const char *cmdline;
-	void __iomem *top, *infra, *spm, *ccif, *md_ccif, *remap;
+	void __iomem *top, *infra, *spm, *ccif_ap_va, *ccif_md_va, *remap;
 	bool have_infra = false, have_spm = false;
 	bool stable, all_one;
 	int ret;
@@ -208,21 +208,21 @@ static int __init cannon_md_probe_init(void)
 
 	if (have_spm && have_infra && (spm_pwr_status & BIT(0)) &&
 	    !(infra_prot_sta & INFRA_MD_PROT_MASK)) {
-		ccif = ioremap(CCIF_AP_BASE, 0x1000);
-		md_ccif = ioremap(CCIF_MD_BASE, 0x1000);
-		if (ccif && md_ccif) {
-			ap_ccif[0] = readl(ccif + CCIF_CON);
-			ap_ccif[1] = readl(ccif + CCIF_BUSY);
-			ap_ccif[2] = readl(ccif + CCIF_START);
-			ap_ccif[3] = readl(ccif + CCIF_TCHNUM);
-			ap_ccif[4] = readl(ccif + CCIF_RCHNUM);
-			ap_ccif[5] = readl(ccif + CCIF_ACK);
-			md_ccif[0] = readl(md_ccif + CCIF_CON);
-			md_ccif[1] = readl(md_ccif + CCIF_BUSY);
-			md_ccif[2] = readl(md_ccif + CCIF_START);
-			md_ccif[3] = readl(md_ccif + CCIF_TCHNUM);
-			md_ccif[4] = readl(md_ccif + CCIF_RCHNUM);
-			md_ccif[5] = readl(md_ccif + CCIF_ACK);
+		ccif_ap_va = ioremap(CCIF_AP_BASE, 0x1000);
+		ccif_md_va = ioremap(CCIF_MD_BASE, 0x1000);
+		if (ccif_ap_va && ccif_md_va) {
+			ap_ccif[0] = readl(ccif_ap_va + CCIF_CON);
+			ap_ccif[1] = readl(ccif_ap_va + CCIF_BUSY);
+			ap_ccif[2] = readl(ccif_ap_va + CCIF_START);
+			ap_ccif[3] = readl(ccif_ap_va + CCIF_TCHNUM);
+			ap_ccif[4] = readl(ccif_ap_va + CCIF_RCHNUM);
+			ap_ccif[5] = readl(ccif_ap_va + CCIF_ACK);
+			md_ccif[0] = readl(ccif_md_va + CCIF_CON);
+			md_ccif[1] = readl(ccif_md_va + CCIF_BUSY);
+			md_ccif[2] = readl(ccif_md_va + CCIF_START);
+			md_ccif[3] = readl(ccif_md_va + CCIF_TCHNUM);
+			md_ccif[4] = readl(ccif_md_va + CCIF_RCHNUM);
+			md_ccif[5] = readl(ccif_md_va + CCIF_ACK);
 			ccif_read = true;
 			pr_info("cannon-md-probe: ap_ccif=%08lx/%08lx/%08lx/%08lx/%08lx/%08lx\n",
 				ap_ccif[0], ap_ccif[1], ap_ccif[2],
@@ -231,10 +231,10 @@ static int __init cannon_md_probe_init(void)
 				md_ccif[0], md_ccif[1], md_ccif[2],
 				md_ccif[3], md_ccif[4], md_ccif[5]);
 		}
-		if (ccif)
-			iounmap(ccif);
-		if (md_ccif)
-			iounmap(md_ccif);
+		if (ccif_ap_va)
+			iounmap(ccif_ap_va);
+		if (ccif_md_va)
+			iounmap(ccif_md_va);
 	} else {
 		pr_info("cannon-md-probe: CCIF read skipped (md1_on=%d prot=%d)\n",
 			!!(spm_pwr_status & BIT(0)),
