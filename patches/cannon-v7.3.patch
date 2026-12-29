@@ -226,7 +226,7 @@
 
 --- a/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
-@@ -0,0 +1,827 @@
+@@ -0,0 +1,894 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/dts-v1/;
 +
@@ -1009,6 +1009,73 @@
 +&i2c1 {
 +	pinctrl-names = "default";
 +	pinctrl-0 = <&i2c1_pins>;
++	clock-frequency = <100000>;
++	status = "okay";
++};
++
++/* Camera I2C buses (i2c2/4/8/9) for read-only PMIC and sensor probing */
++&pio {
++	i2c2_pins: i2c2-pins {
++		pins {
++			pinmux = <(MTK_PIN_NO(101) | 1)>,
++				 <(MTK_PIN_NO(102) | 1)>;
++			input-enable;
++			input-schmitt-enable;
++		};
++	};
++
++	i2c4_pins: i2c4-pins {
++		pins {
++			pinmux = <(MTK_PIN_NO(105) | 1)>,
++				 <(MTK_PIN_NO(106) | 1)>;
++			input-enable;
++			input-schmitt-enable;
++		};
++	};
++
++	i2c8_pins: i2c8-pins {
++		pins {
++			pinmux = <(MTK_PIN_NO(113) | 1)>,
++				 <(MTK_PIN_NO(114) | 1)>;
++			input-enable;
++			input-schmitt-enable;
++		};
++	};
++
++	i2c9_pins: i2c9-pins {
++		pins {
++			pinmux = <(MTK_PIN_NO(141) | 1)>,
++				 <(MTK_PIN_NO(142) | 1)>;
++			input-enable;
++			input-schmitt-enable;
++		};
++	};
++};
++
++&i2c2 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c2_pins>;
++	clock-frequency = <100000>;
++	status = "okay";
++};
++
++&i2c4 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c4_pins>;
++	clock-frequency = <100000>;
++	status = "okay";
++};
++
++&i2c8 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c8_pins>;
++	clock-frequency = <100000>;
++	status = "okay";
++};
++
++&i2c9 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c9_pins>;
 +	clock-frequency = <100000>;
 +	status = "okay";
 +};

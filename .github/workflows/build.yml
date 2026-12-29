@@ -99,8 +99,9 @@ jobs:
             CC="ccache clang-19" modules
           cp modules/cannon-md-probe.ko work/out/cannon-md-probe.ko
           cp modules/cannon-md-loader.ko work/out/cannon-md-loader.ko
-          file work/out/cannon-md-probe.ko work/out/cannon-md-loader.ko
-          ls -lh work/out/cannon-md-probe.ko work/out/cannon-md-loader.ko
+          cp modules/cannon-ccci.ko work/out/cannon-ccci.ko
+          file work/out/cannon-md-probe.ko work/out/cannon-md-loader.ko work/out/cannon-ccci.ko
+          ls -lh work/out/cannon-md-probe.ko work/out/cannon-md-loader.ko work/out/cannon-ccci.ko
 
       - name: Build freestanding initramfs helpers and fetch arm64 busybox
         run: |
@@ -131,7 +132,7 @@ jobs:
           python3 tools/pack_boot_image.py \
             work/out/Image work/out/cannon-rt.dtb \
             work/out/initramfs-persist.cpio.gz work/out/cannon-boot.img
-          (cd work/out && sha256sum Image cannon-rt.dtb initramfs-persist.cpio.gz cannon-boot.img cannon-md-probe.ko cannon-md-loader.ko | tee SHA256SUMS.txt)
+          (cd work/out && sha256sum Image cannon-rt.dtb initramfs-persist.cpio.gz cannon-boot.img cannon-md-probe.ko cannon-md-loader.ko cannon-ccci.ko | tee SHA256SUMS.txt)
           ls -lh work/out/
 
       - name: Upload build artifacts
@@ -145,6 +146,7 @@ jobs:
             work/out/cannon-boot.img
             work/out/cannon-md-probe.ko
             work/out/cannon-md-loader.ko
+            work/out/cannon-ccci.ko
             work/out/SHA256SUMS.txt
           retention-days: 30
 
