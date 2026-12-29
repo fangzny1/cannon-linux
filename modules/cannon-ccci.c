@@ -45,8 +45,10 @@
 
 #define INFRA_CCIF_RESET0	0x150
 #define INFRA_CCIF_RESET1	0x154
+#define INFRA_MD_PROT_SET	0x2A0
 #define INFRA_MD_PROT_CLR	0x2A4
 #define INFRA_MD_PROT_STA	0x228
+#define INFRA_MD_VDNR_SET	0xB84
 #define INFRA_MD_VDNR_CLR	0xB88
 #define INFRA_MD_VDNR_STA	0xB90
 #define INFRA_MD_PROT_MASK	BIT(7)
@@ -364,6 +366,10 @@ static unsigned int ccmni_mtu = 3440;
 module_param(ccmni_mtu, uint, 0444);
 static unsigned int rtc_32k_less;
 module_param(rtc_32k_less, uint, 0444);
+static bool fast_header;
+module_param(fast_header, bool, 0444);
+static bool restore_boot_rails = true;
+module_param(restore_boot_rails, bool, 0444);
 static unsigned int sbp_code;
 module_param(sbp_code, uint, 0444);
 static unsigned int rt_rat_wmid;
@@ -427,6 +433,8 @@ static unsigned int logged_pkt_count;
 static u8 rx_scratch[CCCI_PKT_MAX];
 static struct regulator *vsim1_reg;
 static struct regulator *vsim2_reg;
+static struct regulator *vpu_reg;
+static struct regulator *vrf12_reg;
 static struct cannon_ccci_port ports[PORT_NUM];
 
 static int queue_to_port(u32 q)
@@ -978,56 +986,108 @@ static void set_flight_mode(u32 mode)
 	pr_info("cannon-ccci: flight mode=%u ret=%lu\n", mode, res.a0);
 }
 
-static void md1_power_off(void __iomem *spm)
+static bool poll_reg_mask(void __iomem *reg, u32 mask, bool want_set, int timeout_ms)
 {
-	u32 con, iso;
 	int i;
 
-	iso = readl(spm + SPM_MD_EXT_BUCK_ISO);
-	writel(iso | BIT(0) | BIT(1), spm + SPM_MD_EXT_BUCK_ISO);
+	for (i = 0; i < timeout_ms; i++) {
+		if (!!(readl(reg) & mask) == want_set)
+			return true;
+		usleep_range(1000, 1500);
+	}
+	return false;
+}
+
+static void md1_power_off(void __iomem *spm, void __iomem *infra)
+{
+	u32 con, iso;
+
+	/* Block MD bus masters before removing MTCMOS (matches stock MT6853). */
+	if (infra) {
+		writel(INFRA_MD_PROT_MASK, infra + INFRA_MD_PROT_SET);
+		if (!poll_reg_mask(infra + INFRA_MD_PROT_STA, INFRA_MD_PROT_MASK, true, 1000))
+			pr_warn("cannon-ccci: MD top bus protect ack timeout\n");
+		writel(INFRA_MD_VDNR_MASK, infra + INFRA_MD_VDNR_SET);
+		if (!poll_reg_mask(infra + INFRA_MD_VDNR_STA, INFRA_MD_VDNR_MASK, true, 1000))
+			pr_warn("cannon-ccci: MD VDNR bus protect ack timeout\n");
+	}
+
 	con = readl(spm + SPM_MD1_PWR_CON);
-	con &= ~(BIT(2) | BIT(3));
+	con &= ~BIT(2);
 	writel(con, spm + SPM_MD1_PWR_CON);
+	if (!poll_reg_mask(spm + SPM_PWR_STATUS, BIT(0), false, 1000))
+		pr_warn("cannon-ccci: MD power-off ack timeout\n");
+
+	iso = readl(spm + SPM_MD_EXT_BUCK_ISO);
+	iso |= BIT(0);
+	writel(iso, spm + SPM_MD_EXT_BUCK_ISO);
+	iso |= BIT(1);
+	writel(iso, spm + SPM_MD_EXT_BUCK_ISO);
+
 	con = readl(spm + SPM_MD1_PWR_CON);
 	con &= ~BIT(0);
 	writel(con, spm + SPM_MD1_PWR_CON);
-	for (i = 0; i < 200; i++) {
-		if (!(readl(spm + SPM_PWR_STATUS) & BIT(0)))
-			break;
-		usleep_range(500, 1000);
-	}
+
 	pr_info("cannon-ccci: MD powered off con=%08x sta=%08x buck=%08x\n",
 		readl(spm + SPM_MD1_PWR_CON), readl(spm + SPM_PWR_STATUS),
 		readl(spm + SPM_MD_EXT_BUCK_ISO));
 }
 
-static bool md1_power_on(void __iomem *spm)
+static bool md1_power_on(void __iomem *spm, void __iomem *infra)
 {
 	u32 con, iso;
-	int i;
 
-	con = readl(spm + SPM_MD1_PWR_CON);
-	con &= ~BIT(0);
-	writel(con, spm + SPM_MD1_PWR_CON);
+	/* MD_EXT_BUCK_ISO[1:0] = 0 */
 	iso = readl(spm + SPM_MD_EXT_BUCK_ISO);
 	writel(iso & ~(BIT(0) | BIT(1)), spm + SPM_MD_EXT_BUCK_ISO);
-	usleep_range(100, 200);
 
+	/* PWR_RST_B = 1, then PWR_ON = 1 (do NOT touch PWR_ON_2ND BIT(3)) */
 	con = readl(spm + SPM_MD1_PWR_CON);
-	con |= BIT(2);
-	writel(con, spm + SPM_MD1_PWR_CON);
-	usleep_range(50, 100);
-	con |= BIT(3);
-	writel(con, spm + SPM_MD1_PWR_CON);
 	con |= BIT(0);
 	writel(con, spm + SPM_MD1_PWR_CON);
+	con |= BIT(2);
+	writel(con, spm + SPM_MD1_PWR_CON);
 
-	for (i = 0; i < 200; i++) {
-		if (readl(spm + SPM_PWR_STATUS) & BIT(0))
-			return true;
-		usleep_range(500, 1000);
+	if (!poll_reg_mask(spm + SPM_PWR_STATUS, BIT(0), true, 1000)) {
+		pr_err("cannon-ccci: MD power-on timeout con=%08x sta=%08x\n",
+		       readl(spm + SPM_MD1_PWR_CON), readl(spm + SPM_PWR_STATUS));
+		return false;
 	}
-	return false;
+
+	if (infra) {
+		writel(INFRA_MD_VDNR_MASK, infra + INFRA_MD_VDNR_CLR);
+		writel(INFRA_MD_PROT_MASK, infra + INFRA_MD_PROT_CLR);
+	}
+	pr_info("cannon-ccci: MD powered on con=%08x sta=%08x buck=%08x\n",
+		readl(spm + SPM_MD1_PWR_CON), readl(spm + SPM_PWR_STATUS),
+		readl(spm + SPM_MD_EXT_BUCK_ISO));
+	return true;
+}
+
+static void enable_top_clock(unsigned int id, const char *name)
+{
+	struct device_node *np;
+	struct clk *clk;
+	struct of_phandle_args args = { };
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6853-topckgen");
+	if (!np)
+		return;
+	args.np = np;
+	args.args_count = 1;
+	args.args[0] = id;
+	clk = of_clk_get_from_provider(&args);
+	of_node_put(np);
+	if (IS_ERR(clk)) {
+		pr_warn("cannon-ccci: top clk %s lookup failed: %ld\n",
+			name, PTR_ERR(clk));
+		return;
+	}
+	if (clk_prepare_enable(clk))
+		pr_warn("cannon-ccci: top clk %s enable failed\n", name);
+	else
+		pr_info("cannon-ccci: top clk %s enabled at %lu Hz\n",
+			name, clk_get_rate(clk));
 }
 
 static int enable_md_clocks(void)
@@ -1061,22 +1121,66 @@ static int enable_md_clocks(void)
 	return fail ? -EIO : 0;
 }
 
+static void restore_buck_uv(const char *name, int target_uv)
+{
+	struct regulator *reg;
+	int before, after, ret = 0;
+
+	reg = regulator_get_optional(NULL, name);
+	if (IS_ERR(reg)) {
+		pr_warn("cannon-ccci: %s get failed: %ld\n", name, PTR_ERR(reg));
+		return;
+	}
+	before = regulator_get_voltage(reg);
+	if (before != target_uv)
+		ret = regulator_set_voltage(reg, target_uv, target_uv);
+	after = regulator_get_voltage(reg);
+	pr_info("cannon-ccci: rail %s uv=%d->%d en=%d ret=%d\n",
+		name, before, after, regulator_is_enabled(reg), ret);
+	regulator_put(reg);
+}
+
 static int ensure_vrfdig(void)
 {
-	struct regulator *vpu;
+	struct regulator *reg;
 	int uv, ret = 0;
 
-	vpu = regulator_get(NULL, "vpu");
-	if (IS_ERR(vpu))
-		return PTR_ERR(vpu);
-	uv = regulator_get_voltage(vpu);
-	if (uv < 700000)
-		ret = regulator_set_voltage(vpu, 700000, 750000);
-	if (!ret && !regulator_is_enabled(vpu))
-		ret = regulator_enable(vpu);
-	pr_info("cannon-ccci: vrfdig(vpu) uv=%d en=%d ret=%d\n",
-		regulator_get_voltage(vpu), regulator_is_enabled(vpu), ret);
-	regulator_put(vpu);
+	if (restore_boot_rails) {
+		/* Match stock MT6853 mt6315_S3_default_vosel: vbuck4 (VSRAM_MD) then vbuck1 (VMODEM) */
+		restore_buck_uv("mt6315_3_vbuck4", 825000);
+		restore_buck_uv("mt6315_3_vbuck1", 825000);
+
+		reg = regulator_get_optional(NULL, "vrf12");
+		if (!IS_ERR(reg)) {
+			if (!regulator_is_enabled(reg)) {
+				if (!regulator_enable(reg))
+					vrf12_reg = reg;
+				else
+					regulator_put(reg);
+			} else {
+				regulator_put(reg);
+			}
+			pr_info("cannon-ccci: vrf12 checked (held=%d)\n", !!vrf12_reg);
+		}
+	}
+
+	reg = regulator_get(NULL, "vpu");
+	if (IS_ERR(reg))
+		return PTR_ERR(reg);
+	uv = regulator_get_voltage(reg);
+	if (uv != 700000)
+		ret = regulator_set_voltage(reg, 700000, 700000);
+	if (!ret && !regulator_is_enabled(reg)) {
+		ret = regulator_enable(reg);
+		if (!ret)
+			vpu_reg = reg;
+	}
+	pr_info("cannon-ccci: vrfdig(vpu) uv=%d->%d en=%d held=%d ret=%d\n",
+		uv, regulator_get_voltage(reg), regulator_is_enabled(reg),
+		!!vpu_reg, ret);
+	if (!vpu_reg)
+		regulator_put(reg);
+	usleep_range(300, 500);
 	return ret;
 }
 
@@ -1204,7 +1308,6 @@ static u32 build_runtime_data(const struct md_query_ap_feature *md_f)
 		case F_DT_USB_SMEM:
 		case F_EE_AFTER_EPOF:
 		case F_AP_CCMNI_MTU:
-		case F_CCCI_FAST_HEADER:
 		case F_LWA_SMEM:
 		case F_AUDIO_RAW_SMEM:
 		case F_MULTI_MD_MPU:
@@ -1212,6 +1315,10 @@ static u32 build_runtime_data(const struct md_query_ap_feature *md_f)
 		case F_MD_CONSYS_SMEM:
 		case F_NVRAM_CACHE_SMEM:
 			ap.support_mask = CCCI_FEATURE_MUST_SUPPORT;
+			break;
+		case F_CCCI_FAST_HEADER:
+			ap.support_mask = fast_header ?
+				CCCI_FEATURE_MUST_SUPPORT : CCCI_FEATURE_NOT_SUPPORT;
 			break;
 		case F_MISC_RTC_32K_LESS:
 			ap.support_mask = rtc_32k_less ?
@@ -1478,7 +1585,17 @@ static void cleanup_all(void)
 	destroy_ports();
 	if (poweroff_on_exit && spm_va) {
 		set_flight_mode(MD_FLIGHT_MODE_ON);
-		md1_power_off(spm_va);
+		md1_power_off(spm_va, infra_va);
+	}
+	if (vpu_reg) {
+		regulator_disable(vpu_reg);
+		regulator_put(vpu_reg);
+		vpu_reg = NULL;
+	}
+	if (vrf12_reg) {
+		regulator_disable(vrf12_reg);
+		regulator_put(vrf12_reg);
+		vrf12_reg = NULL;
 	}
 	if (vsim1_reg) {
 		regulator_disable(vsim1_reg);
@@ -1598,7 +1715,7 @@ static int __init cannon_ccci_init(void)
 
 	if (do_power_cycle) {
 		set_flight_mode(MD_FLIGHT_MODE_ON);
-		md1_power_off(spm_va);
+		md1_power_off(spm_va, infra_va);
 		msleep(200);
 	}
 
@@ -1613,9 +1730,13 @@ static int __init cannon_ccci_init(void)
 		writel(INFRA_CLDMA_SPI1_MASK, infra_va + 0xA4);
 		writel(INFRA_CCIF_SPI6_MASK, infra_va + 0xC0);
 	}
+	enable_top_clock(CLK_TOP_AXI, "top_axi");
+	enable_top_clock(CLK_TOP_DPMAIF_MAIN, "top_dpmaif_main");
 
-	writel(INFRA_MD_VDNR_MASK, infra_va + INFRA_MD_VDNR_CLR);
-	writel(INFRA_MD_PROT_MASK, infra_va + INFRA_MD_PROT_CLR);
+	if (!do_power_cycle) {
+		writel(INFRA_MD_VDNR_MASK, infra_va + INFRA_MD_VDNR_CLR);
+		writel(INFRA_MD_PROT_MASK, infra_va + INFRA_MD_PROT_CLR);
+	}
 
 	if (do_ccif_reset) {
 		writel(BIT(7) | BIT(8), infra_va + INFRA_CCIF_RESET0);
@@ -1646,7 +1767,7 @@ static int __init cannon_ccci_init(void)
 	if (do_flight_off)
 		set_flight_mode(MD_FLIGHT_MODE_OFF);
 
-	if (do_power_cycle && !md1_power_on(spm_va)) {
+	if (do_power_cycle && !md1_power_on(spm_va, infra_va)) {
 		ret = -ETIMEDOUT;
 		goto fail;
 	}
