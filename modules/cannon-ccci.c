@@ -25,8 +25,11 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <linux/poll.h>
 #include <linux/random.h>
+#include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
@@ -61,8 +64,12 @@
 #define SPM_MD_EXT_BUCK_ISO	0x398
 #define SPM_PWR_STATUS		0x16C
 
+#define CCCI_SECURE_CLOCK_REQUEST	5
 #define CCCI_SECURE_POWER_CONFIG	6
 #define CCCI_SECURE_FLIGHT_MODE		7
+#define MD_REG_AP_MDSRC_REQ		0
+#define MD_REG_AP_MDSRC_ACK		1
+#define MD_REG_AP_MDSRC_SETTLE		2
 #define MD_KERNEL_BOOT_UP		0
 #define MD_FLIGHT_MODE_OFF		0
 #define MD_FLIGHT_MODE_ON		1
@@ -392,6 +399,21 @@ static bool enable_vmodem;
 module_param(enable_vmodem, bool, 0444);
 static bool srclken_rf_fpm;
 module_param(srclken_rf_fpm, bool, 0444);
+static bool lock_md_clk_src;
+static int lock_md_clk_src_set(const char *val, const struct kernel_param *kp);
+static const struct kernel_param_ops lock_md_clk_src_ops = {
+	.set = lock_md_clk_src_set,
+	.get = param_get_bool,
+};
+module_param_cb(lock_md_clk_src, &lock_md_clk_src_ops, &lock_md_clk_src, 0644);
+static bool pmic_lp_init;
+module_param(pmic_lp_init, bool, 0444);
+static bool force_dcxo_rf_sw;
+module_param(force_dcxo_rf_sw, bool, 0444);
+static bool va09_900mv;
+module_param(va09_900mv, bool, 0444);
+static bool md_clk_src_locked;
+static bool dcxo_rf_sw_forced;
 static struct regulator *vpa_reg;
 static bool vpa_on;
 static int vpa_on_set(const char *val, const struct kernel_param *kp);
@@ -991,6 +1013,104 @@ static void set_flight_mode(u32 mode)
 		      CCCI_SECURE_FLIGHT_MODE, mode,
 		      0, 0, 0, 0, 0, &res);
 	pr_info("cannon-ccci: flight mode=%u ret=%lu\n", mode, res.a0);
+}
+
+static void apply_md_clk_src_lock(bool locked)
+{
+	struct arm_smccc_res res = {};
+
+	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL,
+		      CCCI_SECURE_CLOCK_REQUEST, MD_REG_AP_MDSRC_REQ,
+		      locked ? 1 : 0, 0, 0, 0, 0, &res);
+	md_clk_src_locked = locked;
+	if (locked) {
+		struct arm_smccc_res sres = {}, ares = {};
+		unsigned long settle;
+
+		arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL,
+			      CCCI_SECURE_CLOCK_REQUEST, MD_REG_AP_MDSRC_SETTLE,
+			      0, 0, 0, 0, 0, &sres);
+		settle = (sres.a0 > 0 && sres.a0 < 10) ? sres.a0 : 3;
+		mdelay(settle);
+		arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL,
+			      CCCI_SECURE_CLOCK_REQUEST, MD_REG_AP_MDSRC_ACK,
+			      0, 0, 0, 0, 0, &ares);
+		pr_info("cannon-ccci: AP_MDSRC_REQ=1 req_ret=%lu settle=%lu(raw=%lu) ack=%lu\n",
+			res.a0, settle, sres.a0, ares.a0);
+	} else {
+		pr_info("cannon-ccci: AP_MDSRC_REQ=0 req_ret=%lu\n", res.a0);
+	}
+}
+
+static int lock_md_clk_src_set(const char *val, const struct kernel_param *kp)
+{
+	bool want;
+	int ret = kstrtobool(val, &want);
+
+	if (ret)
+		return ret;
+	lock_md_clk_src = want;
+	if (spm_va)
+		apply_md_clk_src_lock(want);
+	return 0;
+}
+
+static struct regmap *get_pwrap_regmap(struct platform_device **out_pdev)
+{
+	struct device_node *np;
+	struct platform_device *pdev;
+	struct regmap *rm;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6853-pwrap");
+	if (!np)
+		return NULL;
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return NULL;
+	rm = dev_get_regmap(&pdev->dev, NULL);
+	if (!rm) {
+		put_device(&pdev->dev);
+		return NULL;
+	}
+	*out_pdev = pdev;
+	return rm;
+}
+
+static void apply_pmic_pwrap_tweaks(void)
+{
+	struct platform_device *pdev = NULL;
+	struct regmap *rm;
+	unsigned int v1 = 0, v2 = 0;
+
+	if (!pmic_lp_init && !force_dcxo_rf_sw)
+		return;
+	rm = get_pwrap_regmap(&pdev);
+	if (!rm) {
+		pr_warn("cannon-ccci: pwrap regmap not found\n");
+		return;
+	}
+	if (pmic_lp_init) {
+		regmap_read(rm, 0x149a, &v1);
+		regmap_write(rm, 0x149c, BIT(1)); /* VPU SRCLKEN1 HW_LP */
+		regmap_read(rm, 0x149a, &v2);
+		pr_info("cannon-ccci: pmic_lp VPU_OP_CFG 0x%04x -> 0x%04x\n", v1, v2);
+
+		regmap_read(rm, 0x1c46, &v1);
+		regmap_write(rm, 0x1c48, BIT(1)); /* VA09 SRCLKEN1 OP_EN */
+		regmap_write(rm, 0x1c4e, BIT(1)); /* VA09 SRCLKEN1 HW_LP */
+		regmap_read(rm, 0x1c4c, &v2);
+		pr_info("cannon-ccci: pmic_lp VA09 OP_EN=0x%04x OP_CFG=0x%04x\n", v1, v2);
+	}
+	if (force_dcxo_rf_sw) {
+		regmap_read(rm, 0x0788, &v1);
+		regmap_write(rm, 0x078c, 0x3U << 9); /* XO_EXTBUF4_MODE = 0 (SW) */
+		regmap_write(rm, 0x078a, BIT(11));   /* XO_EXTBUF4_EN_M = 1 (ON) */
+		regmap_read(rm, 0x0788, &v2);
+		dcxo_rf_sw_forced = true;
+		pr_info("cannon-ccci: DCXO_CW00 0x%04x -> 0x%04x (XO_EXTBUF4 SW ON)\n", v1, v2);
+	}
+	put_device(&pdev->dev);
 }
 
 static bool poll_reg_mask(void __iomem *reg, u32 mask, bool want_set, int timeout_ms)
@@ -1594,6 +1714,18 @@ static void cleanup_all(void)
 		set_flight_mode(MD_FLIGHT_MODE_ON);
 		md1_power_off(spm_va, infra_va);
 	}
+	if (md_clk_src_locked)
+		apply_md_clk_src_lock(false);
+	if (dcxo_rf_sw_forced) {
+		struct platform_device *pdev = NULL;
+		struct regmap *rm = get_pwrap_regmap(&pdev);
+
+		if (rm) {
+			regmap_write(rm, 0x078a, BIT(9)); /* restore XO_EXTBUF4_MODE=1 */
+			put_device(&pdev->dev);
+		}
+		dcxo_rf_sw_forced = false;
+	}
 	if (vpu_reg) {
 		regulator_disable(vpu_reg);
 		regulator_put(vpu_reg);
@@ -1775,8 +1907,10 @@ static int __init cannon_ccci_init(void)
 		vmodem_reg = enable_rail_uv("vmodem", 0);
 	if (enable_rf_fe) {
 		for (i = 0; i < ARRAY_SIZE(rf_fe_names); i++)
-			rf_fe_regs[i] = enable_rail_uv(rf_fe_names[i], 0);
+			rf_fe_regs[i] = enable_rail_uv(rf_fe_names[i],
+				(va09_900mv && !strcmp(rf_fe_names[i], "va09")) ? 900000 : 0);
 	}
+	apply_pmic_pwrap_tweaks();
 	if (srclken_rf_fpm) {
 		void __iomem *rc = ioremap(0x1000F000UL, 0x1000);
 
@@ -1798,6 +1932,8 @@ static int __init cannon_ccci_init(void)
 		ret = -ETIMEDOUT;
 		goto fail;
 	}
+	if (lock_md_clk_src)
+		apply_md_clk_src_lock(true);
 
 	ret = init_ports();
 	if (ret)
