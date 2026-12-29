@@ -508,10 +508,10 @@ static void ring_init_region(u8 *base, const u32 *rx_tab, const u32 *tx_tab,
 	for (i = 0; i < CCIF_QUEUE_NUM; i++) {
 		u32 rsz = rx_tab[i];
 		u32 tsz = tx_tab[i];
-		u32 total = 32U + rsz + tsz;
+		u32 total = 40U + rsz + tsz;
 		u8 *q = base + off;
 		u32 *hdr = (u32 *)q;
-		u32 *ftr = (u32 *)(q + 24U + rsz + tsz);
+		u32 *ftr = (u32 *)(q + 32U + rsz + tsz);
 
 		WRITE_ONCE(hdr[0], CCCI_RBF_HEADER);
 		WRITE_ONCE(hdr[1], CCCI_RBF_HEADER);
