@@ -7,9 +7,17 @@
  * Optional sysfs params allow reading/toggling LDO enable bits during sensor probing.
  */
 
+#include <linux/clk.h>
 #include <linux/i2c.h>
+#include <linux/io.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/regulator/consumer.h>
+
+#define MT6853_PIO_BASE		0x10005000
+#define MT6853_GPIO_MODE6_OFF	0x360 /* GPIO48..55, 4 bits each */
+#define MT6853_MCLK_MASK	0x000ffff0U /* GPIO49..52 */
+#define MT6853_MCLK_MODE1	0x00011110U /* CMMCLK0..3 = mode 1 */
 
 #define FAN53870_ADDR		0x35
 #define FAN53870_REG_PID	0x00
@@ -31,9 +39,82 @@ static bool apply_stock_v;
 module_param(apply_stock_v, bool, 0444);
 MODULE_PARM_DESC(apply_stock_v, "Program stock FAN53870 LDO1..7 voltages on init");
 
+static bool enable_mclk;
+module_param(enable_mclk, bool, 0444);
+MODULE_PARM_DESC(enable_mclk, "Enable 24MHz fcamtg{,2,3,4}_ck and GPIO49..52 mode 1");
+
 static unsigned int ldo_mask;
 static struct i2c_client *fan_client;
 static struct regulator *vcamio_reg;
+static struct clk *mclk_clks[4];
+static void __iomem *pio_mode6;
+static u32 saved_mode6;
+
+static void fan_mclk_on(struct device *dev)
+{
+	static const u32 clk_ids[4] = { 80, 82, 84, 86 }; /* CLK_TOP_CAMTG{,2,3,4} */
+	struct device_node *topck;
+	struct of_phandle_args args;
+	int i;
+
+	topck = of_find_compatible_node(NULL, NULL, "mediatek,mt6853-topckgen");
+	if (!topck) {
+		dev_warn(dev, "topckgen node not found\n");
+		return;
+	}
+	for (i = 0; i < 4; i++) {
+		args.np = topck;
+		args.args_count = 1;
+		args.args[0] = clk_ids[i];
+		mclk_clks[i] = of_clk_get_from_provider(&args);
+		if (IS_ERR(mclk_clks[i])) {
+			dev_warn(dev, "mclk[%d] id=%u get err=%ld\n",
+				 i, clk_ids[i], PTR_ERR(mclk_clks[i]));
+			mclk_clks[i] = NULL;
+			continue;
+		}
+		if (clk_prepare_enable(mclk_clks[i])) {
+			dev_warn(dev, "mclk[%d] enable failed\n", i);
+			clk_put(mclk_clks[i]);
+			mclk_clks[i] = NULL;
+		} else {
+			dev_info(dev, "mclk[%d] enabled rate=%lu\n",
+				 i, clk_get_rate(mclk_clks[i]));
+		}
+	}
+	of_node_put(topck);
+
+	pio_mode6 = ioremap(MT6853_PIO_BASE + MT6853_GPIO_MODE6_OFF, 4);
+	if (pio_mode6) {
+		u32 v = readl(pio_mode6);
+
+		saved_mode6 = v;
+		v = (v & ~MT6853_MCLK_MASK) | MT6853_MCLK_MODE1;
+		writel(v, pio_mode6);
+		dev_info(dev, "GPIO49..52 mode6: 0x%08x -> 0x%08x\n", saved_mode6, readl(pio_mode6));
+	}
+}
+
+static void fan_mclk_off(void)
+{
+	int i;
+
+	if (pio_mode6) {
+		u32 v = readl(pio_mode6);
+
+		v = (v & ~MT6853_MCLK_MASK) | (saved_mode6 & MT6853_MCLK_MASK);
+		writel(v, pio_mode6);
+		iounmap(pio_mode6);
+		pio_mode6 = NULL;
+	}
+	for (i = 0; i < 4; i++) {
+		if (mclk_clks[i]) {
+			clk_disable_unprepare(mclk_clks[i]);
+			clk_put(mclk_clks[i]);
+			mclk_clks[i] = NULL;
+		}
+	}
+}
 
 static int fan_dump_regs(struct i2c_client *c)
 {
@@ -131,9 +212,12 @@ static int __init cannon_fan53870_init(void)
 			dev_warn(&fan_client->dev, "vcamio get failed: %ld\n", PTR_ERR(reg));
 		}
 	}
+	if (enable_mclk)
+		fan_mclk_on(&fan_client->dev);
 	ret = fan_dump_regs(fan_client);
 	if (ret) {
 		dev_err(&fan_client->dev, "FAN53870 reg read failed: %d\n", ret);
+		fan_mclk_off();
 		if (vcamio_reg) {
 			regulator_disable(vcamio_reg);
 			regulator_put(vcamio_reg);
@@ -148,6 +232,7 @@ static int __init cannon_fan53870_init(void)
 
 static void __exit cannon_fan53870_exit(void)
 {
+	fan_mclk_off();
 	if (fan_client) {
 		i2c_smbus_write_byte_data(fan_client, FAN53870_REG_ENABLE, 0x00);
 		i2c_unregister_device(fan_client);
