@@ -102,8 +102,12 @@ jobs:
           cp modules/cannon-ccci.ko work/out/cannon-ccci.ko
           cp modules/cannon-dpmaif.ko work/out/cannon-dpmaif.ko
           cp modules/cannon-fan53870.ko work/out/cannon-fan53870.ko
-          file work/out/cannon-md-probe.ko work/out/cannon-md-loader.ko work/out/cannon-ccci.ko work/out/cannon-dpmaif.ko work/out/cannon-fan53870.ko
-          ls -lh work/out/cannon-md-probe.ko work/out/cannon-md-loader.ko work/out/cannon-ccci.ko work/out/cannon-dpmaif.ko work/out/cannon-fan53870.ko
+          for f in work/build/drivers/media/platform/mediatek/camsv/*.ko \
+                   work/build/drivers/media/platform/mediatek/isp/*.ko \
+                   work/build/drivers/media/i2c/ov8856.ko; do
+            [ -f "$f" ] && cp "$f" work/out/
+          done
+          ls -lh work/out/*.ko
 
       - name: Build freestanding initramfs helpers and fetch arm64 busybox
         run: |
