@@ -57,9 +57,19 @@ struct dpmaif_tx_queue {
 	u32 release_index;
 };
 
+#define CANNON_DPMAIF_MAX_NETIFS	4U
+
+struct dpmaif_device;
+
+struct dpmaif_netdev_priv {
+	struct dpmaif_device *dev;
+	u8 netif_id;
+};
+
 struct dpmaif_device {
 	struct platform_device *platform;
-	struct net_device *netdev;
+	struct net_device *netdevs[CANNON_DPMAIF_MAX_NETIFS];
+	unsigned int num_netifs;
 	struct pecm30_dpmaif_hw hw;
 	struct clk *clocks[2];
 	struct dpmaif_bat_queue bat[2];
@@ -90,6 +100,7 @@ static struct dpmaif_device *dpmaif_dev;
 static DEFINE_MUTEX(control_lock);
 
 static unsigned int netif;
+static unsigned int num_netifs = 2;
 static unsigned int tx_queue;
 static bool running;
 static bool faulted;
@@ -110,6 +121,7 @@ static unsigned long tx_dropped;
 static unsigned long pit_seq_resync;
 
 module_param(netif, uint, 0444);
+module_param(num_netifs, uint, 0444);
 module_param(tx_queue, uint, 0644);
 module_param(allow_tx, bool, 0644);
 module_param(faulted, bool, 0444);
@@ -132,7 +144,9 @@ static int dpmaif_stop_locked(struct dpmaif_device *device)
 {
 	int result;
 
-	netif_carrier_off(device->netdev);
+	for (unsigned int i = 0; i < device->num_netifs; i++)
+		if (device->netdevs[i])
+			netif_carrier_off(device->netdevs[i]);
 	if (!device->hardware_touched)
 		return 0;
 	dpmaif_hw_mask(&device->hw);
@@ -234,8 +248,10 @@ static int dpmaif_receive_payload(struct dpmaif_device *device,
 	if (!info->continued) {
 		struct sk_buff *packet = device->rx_packet;
 		u8 version = packet->len ? (packet->data[0] >> 4) : 0;
-		bool deliver = (device->rx_channel == netif) && !device->rx_drop &&
-			       netif_running(device->netdev) && (version == 4 || version == 6);
+		struct net_device *nd = (device->rx_channel < device->num_netifs) ?
+					device->netdevs[device->rx_channel] : NULL;
+		bool deliver = nd && !device->rx_drop &&
+			       netif_running(nd) && (version == 4 || version == 6);
 
 		device->rx_packet = NULL;
 		device->rx_message = false;
@@ -246,16 +262,17 @@ static int dpmaif_receive_payload(struct dpmaif_device *device,
 				 device->rx_drop, deliver);
 		rx_packets++;
 		if (deliver) {
-			packet->dev = device->netdev;
+			packet->dev = nd;
 			packet->protocol = htons(version == 6 ? ETH_P_IPV6 : ETH_P_IP);
 			skb_reset_network_header(packet);
 			packet->ip_summed = CHECKSUM_NONE;
-			device->netdev->stats.rx_packets++;
-			device->netdev->stats.rx_bytes += packet->len;
+			nd->stats.rx_packets++;
+			nd->stats.rx_bytes += packet->len;
 			netif_rx(packet);
 		} else {
 			rx_dropped++;
-			device->netdev->stats.rx_dropped++;
+			if (nd)
+				nd->stats.rx_dropped++;
 			dev_kfree_skb(packet);
 		}
 	}
@@ -388,22 +405,25 @@ static int dpmaif_transmit(struct dpmaif_device *device)
 		}
 		if (skb_linearize(packet)) {
 			tx_dropped++;
-			device->netdev->stats.tx_dropped++;
+			if (packet->dev)
+				packet->dev->stats.tx_dropped++;
 			dev_kfree_skb(packet);
 			continue;
 		}
 		address = dma_map_single(dma_device, packet->data, packet->len, DMA_TO_DEVICE);
 		if (dma_mapping_error(dma_device, address)) {
 			tx_dropped++;
-			device->netdev->stats.tx_dropped++;
+			if (packet->dev)
+				packet->dev->stats.tx_dropped++;
 			dev_kfree_skb(packet);
 			continue;
 		}
-		result = cannon_dpmaif_encode_tx(entries, address, packet->len, netif);
+		result = cannon_dpmaif_encode_tx(entries, address, packet->len, packet->cb[0]);
 		if (result) {
 			dma_unmap_single(dma_device, address, packet->len, DMA_TO_DEVICE);
 			tx_dropped++;
-			device->netdev->stats.tx_dropped++;
+			if (packet->dev)
+				packet->dev->stats.tx_dropped++;
 			dev_kfree_skb(packet);
 			continue;
 		}
@@ -420,8 +440,10 @@ static int dpmaif_transmit(struct dpmaif_device *device)
 			return result;
 		tx_packets++;
 		tx_bytes += packet->len;
-		device->netdev->stats.tx_packets++;
-		device->netdev->stats.tx_bytes += packet->len;
+		if (packet->dev) {
+			packet->dev->stats.tx_packets++;
+			packet->dev->stats.tx_bytes += packet->len;
+		}
 	}
 	return 0;
 }
@@ -486,7 +508,8 @@ static irqreturn_t dpmaif_interrupt(int irq, void *data)
 
 static netdev_tx_t dpmaif_start_xmit(struct sk_buff *packet, struct net_device *netdev)
 {
-	struct dpmaif_device *device = *(struct dpmaif_device **)netdev_priv(netdev);
+	struct dpmaif_netdev_priv *priv = netdev_priv(netdev);
+	struct dpmaif_device *device = priv->dev;
 
 	if (!READ_ONCE(allow_tx) || !READ_ONCE(running) || READ_ONCE(faulted) ||
 	    !packet->len || packet->len > 1500 || skb_queue_len(&device->pending) >= 64) {
@@ -495,6 +518,8 @@ static netdev_tx_t dpmaif_start_xmit(struct sk_buff *packet, struct net_device *
 		dev_kfree_skb(packet);
 		return NETDEV_TX_OK;
 	}
+	packet->cb[0] = priv->netif_id;
+	packet->dev = netdev;
 	skb_queue_tail(&device->pending, packet);
 	mod_delayed_work(system_dfl_wq, &device->service, 0);
 	return NETDEV_TX_OK;
@@ -584,11 +609,13 @@ static int dpmaif_set_run(const char *value, const struct kernel_param *paramete
 	enable_irq(device->irq);
 	device->irq_enabled = true;
 	dpmaif_hw_unmask(&device->hw);
-	if (netif_running(device->netdev))
-		netif_carrier_on(device->netdev);
+	for (unsigned int i = 0; i < device->num_netifs; i++)
+		if (device->netdevs[i] && netif_running(device->netdevs[i]))
+			netif_carrier_on(device->netdevs[i]);
 	schedule_delayed_work(&device->service, 0);
-	dev_info(&device->platform->dev, "cannon-dpmaif DMA started on %s (tx_queue=%u)\n",
-		 device->netdev->name, READ_ONCE(tx_queue));
+	dev_info(&device->platform->dev,
+		 "cannon-dpmaif DMA started (%u netifs, tx_queue=%u)\n",
+		 device->num_netifs, READ_ONCE(tx_queue));
 unlock:
 	mutex_unlock(&device->lock);
 control_unlock:
@@ -803,27 +830,43 @@ static int dpmaif_probe_device(struct platform_device *platform)
 				  IRQF_NO_AUTOEN, "cannon-dpmaif", device);
 	if (result)
 		goto rings;
-	device->netdev = alloc_netdev(sizeof(struct dpmaif_device *), "ccmni%d",
-				      NET_NAME_UNKNOWN, dpmaif_netdev_setup);
-	if (!device->netdev) {
-		result = -ENOMEM;
-		goto rings;
-	}
-	snprintf(device->netdev->name, IFNAMSIZ, "ccmni%u", netif);
-	*(struct dpmaif_device **)netdev_priv(device->netdev) = device;
-	SET_NETDEV_DEV(device->netdev, &platform->dev);
-	netif_carrier_off(device->netdev);
-	result = register_netdev(device->netdev);
-	if (result) {
-		free_netdev(device->netdev);
-		device->netdev = NULL;
-		goto rings;
+	device->num_netifs = clamp_t(unsigned int, num_netifs, 1, CANNON_DPMAIF_MAX_NETIFS);
+	for (unsigned int i = 0; i < device->num_netifs; i++) {
+		struct net_device *nd = alloc_netdev(sizeof(struct dpmaif_netdev_priv),
+						     "ccmni%d", NET_NAME_UNKNOWN,
+						     dpmaif_netdev_setup);
+		struct dpmaif_netdev_priv *priv;
+
+		if (!nd) {
+			result = -ENOMEM;
+			goto netdevs_err;
+		}
+		snprintf(nd->name, IFNAMSIZ, "ccmni%u", i);
+		priv = netdev_priv(nd);
+		priv->dev = device;
+		priv->netif_id = (u8)i;
+		SET_NETDEV_DEV(nd, &platform->dev);
+		netif_carrier_off(nd);
+		result = register_netdev(nd);
+		if (result) {
+			free_netdev(nd);
+			goto netdevs_err;
+		}
+		device->netdevs[i] = nd;
 	}
 	of_node_put(provider);
 	dev_info(&platform->dev,
-		 "MT6297 DPMAIF ready; %s registered DOWN, DMA idle; PIT=%pad BAT=%pad\n",
-		 device->netdev->name, &device->pit_address, &device->bat[0].address);
+		 "MT6297 DPMAIF ready; %u ccmni netifs registered DOWN, DMA idle; PIT=%pad BAT=%pad\n",
+		 device->num_netifs, &device->pit_address, &device->bat[0].address);
 	return 0;
+netdevs_err:
+	for (unsigned int i = 0; i < device->num_netifs; i++) {
+		if (device->netdevs[i]) {
+			unregister_netdev(device->netdevs[i]);
+			free_netdev(device->netdevs[i]);
+			device->netdevs[i] = NULL;
+		}
+	}
 rings:
 	dpmaif_free_rings(device);
 clocks:
@@ -843,8 +886,13 @@ static void dpmaif_remove_device(struct platform_device *platform)
 	struct dpmaif_device *device = platform_get_drvdata(platform);
 
 	cancel_delayed_work_sync(&device->service);
-	unregister_netdev(device->netdev);
-	free_netdev(device->netdev);
+	for (unsigned int i = 0; i < device->num_netifs; i++) {
+		if (device->netdevs[i]) {
+			unregister_netdev(device->netdevs[i]);
+			free_netdev(device->netdevs[i]);
+			device->netdevs[i] = NULL;
+		}
+	}
 	dpmaif_free_rings(device);
 	for (unsigned int i = 0; i < ARRAY_SIZE(device->clocks); i++) {
 		if (!device->clocks_stopped && device->clocks[i])
