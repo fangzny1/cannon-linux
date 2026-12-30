@@ -230,6 +230,27 @@ static int force_mux_src = -1;
 module_param(force_mux_src, int, 0644);
 MODULE_PARM_DESC(force_mux_src, "override cam mux 5 source (SENINF mux idx, -1=default)");
 
+static int phy_0000 = -1;
+module_param(phy_0000, int, 0644);
+static int phy_1000 = -1;
+module_param(phy_1000, int, 0644);
+static int phy_2004 = -1;
+module_param(phy_2004, int, 0644);
+static int phy_2030 = -1;
+module_param(phy_2030, int, 0644);
+static int phy_2034 = -1;
+module_param(phy_2034, int, 0644);
+static int phy_0020 = -1;
+module_param(phy_0020, int, 0644);
+static int phy_1020 = -1;
+module_param(phy_1020, int, 0644);
+static int phy_0008 = -1;
+module_param(phy_0008, int, 0644);
+static int phy_000c = -1;
+module_param(phy_000c, int, 0644);
+static int phy_0010 = -1;
+module_param(phy_0010, int, 0644);
+
 
 
 /* Unpacked Bayer RAW10: one 16-bit word per pixel, 10-bit value in the low
@@ -426,7 +447,7 @@ static u32 mtk_camsv_seninf_off(int path)
 
 static u32 mtk_camsv_phy_dst_base(int path)
 {
-	if (phy_4lane == 1 || phy_4lane == 2)
+	if (phy_4lane == 1 || phy_4lane == 2 || (phy_4lane >= 5 && phy_4lane <= 9))
 		return 0x0000;
 	if (phy_4lane == 3)
 		return 0x4000;
@@ -437,6 +458,18 @@ static u32 mtk_camsv_phy_dst_base(int path)
 	if (path == MTK_CAMSV_PATH_OV16A10)
 		return 0x8000;
 	return 0x4000;
+}
+
+static void mtk_camsv_write_phy_slice(void __iomem *base,
+				      const struct mtk_camsv_reg *t, size_t n,
+				      u32 src_start, u32 src_len, u32 dst_start)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		if (t[i].off >= src_start && t[i].off < src_start + src_len)
+			writel(t[i].val, base + dst_start + (t[i].off - src_start));
+	}
 }
 
 static void mtk_camsv_write_phy_rebased(void __iomem *base,
@@ -583,6 +616,37 @@ static void mtk_camsv_replay(struct mtk_camsv *camsv, int path)
 					    ARRAY_SIZE(mt6853_phy_rear_replay),
 					    0x8000, 0x8000);
 		dev_info(camsv->dev, "phy_4lane=4: rear PHY2\n");
+	} else if (phy_4lane == 5 || phy_4lane == 6 || phy_4lane == 9) {
+		/* Keep gc02's working CSI0A (0x0000..0x0fff) + DIG (0x2000..0x3fff),
+		 * enable only CSI0B (0x1000..0x1fff) from front PHY1B (0x5000). */
+		mtk_camsv_write_table_skip(camsv->phy, mt6853_phy_gc02m1b_replay,
+					   ARRAY_SIZE(mt6853_phy_gc02m1b_replay),
+					   mtk_camsv_phy_skip, path);
+		writel(0, camsv->phy + 0x1048);
+		mtk_camsv_write_phy_slice(camsv->phy, mt6853_phy_front_replay,
+					  ARRAY_SIZE(mt6853_phy_front_replay),
+					  0x5000, 0x1000, 0x1000);
+		if (phy_4lane == 6)
+			writel(0x00000f01, camsv->phy + 0x2000);
+		if (phy_4lane == 9)
+			writel(0x00074713, camsv->phy + 0x0000);
+		dev_info(camsv->dev, "phy_4lane=%d: gc02 CSI0A+DIG + front CSI0B\n", phy_4lane);
+	} else if (phy_4lane == 7) {
+		mtk_camsv_write_table_skip(camsv->phy, mt6853_phy_gc02m1b_replay,
+					   ARRAY_SIZE(mt6853_phy_gc02m1b_replay),
+					   mtk_camsv_phy_skip, path);
+		mtk_camsv_write_phy_slice(camsv->phy, mt6853_phy_rear_replay,
+					  ARRAY_SIZE(mt6853_phy_rear_replay),
+					  0x9000, 0x1000, 0x1000);
+		dev_info(camsv->dev, "phy_4lane=7: gc02 CSI0A+DIG + rear CSI0B\n");
+	} else if (phy_4lane == 8) {
+		mtk_camsv_write_phy_rebased(camsv->phy, mt6853_phy_front_replay,
+					    ARRAY_SIZE(mt6853_phy_front_replay),
+					    0x4000, 0x0000);
+		writel(0x80532041, camsv->phy + 0x2004);
+		writel(0x00001010, camsv->phy + 0x2030);
+		writel(0x00200010, camsv->phy + 0x2034);
+		dev_info(camsv->dev, "phy_4lane=8: front4L->PHY0 + gc02 2004/2030/2034\n");
 	}
 
 	{
@@ -594,6 +658,26 @@ static void mtk_camsv_replay(struct mtk_camsv *camsv, int path)
 			writel((u32)phy_settle, camsv->phy + pbase + 0x20a0);
 		if (phy_mode_2000 >= 0)
 			writel((u32)phy_mode_2000, camsv->phy + pbase + 0x2000);
+		if (phy_0000 >= 0)
+			writel((u32)phy_0000, camsv->phy + pbase + 0x0000);
+		if (phy_1000 >= 0)
+			writel((u32)phy_1000, camsv->phy + pbase + 0x1000);
+		if (phy_2004 >= 0)
+			writel((u32)phy_2004, camsv->phy + pbase + 0x2004);
+		if (phy_2030 >= 0)
+			writel((u32)phy_2030, camsv->phy + pbase + 0x2030);
+		if (phy_2034 >= 0)
+			writel((u32)phy_2034, camsv->phy + pbase + 0x2034);
+		if (phy_0020 >= 0)
+			writel((u32)phy_0020, camsv->phy + pbase + 0x0020);
+		if (phy_1020 >= 0)
+			writel((u32)phy_1020, camsv->phy + pbase + 0x1020);
+		if (phy_0008 >= 0)
+			writel((u32)phy_0008, camsv->phy + pbase + 0x0008);
+		if (phy_000c >= 0)
+			writel((u32)phy_000c, camsv->phy + pbase + 0x000c);
+		if (phy_0010 >= 0)
+			writel((u32)phy_0010, camsv->phy + pbase + 0x0010);
 	}
 }
 
