@@ -226,7 +226,7 @@
 
 --- a/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
-@@ -0,0 +1,957 @@
+@@ -0,0 +1,954 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/dts-v1/;
 +
@@ -751,11 +751,8 @@
 +
 +/* Keep only MFG0/1/2/3/5 (0-4) and DISP (5) domains; unneeded domains fail on this unit. */
 +&spm {
-+	/* power-domain@7 (AUDIO) re-enabled for persist21 audio bringup */
++	/* power-domain@7 (AUDIO) and @9..11 (CAM/CAM_RAWA/CAM_RAWB) enabled */
 +	/delete-node/ power-domain@8;
-+	/delete-node/ power-domain@9;
-+	/delete-node/ power-domain@10;
-+	/delete-node/ power-domain@11;
 +	/delete-node/ power-domain@12;
 +	/delete-node/ power-domain@13;
 +};
