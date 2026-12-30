@@ -119,6 +119,7 @@ static unsigned long tx_reclaimed;
 static unsigned long rx_dropped;
 static unsigned long tx_dropped;
 static unsigned long pit_seq_resync;
+static unsigned long rx_partial_dropped;
 
 module_param(netif, uint, 0444);
 module_param(num_netifs, uint, 0444);
@@ -139,6 +140,7 @@ module_param(tx_reclaimed, ulong, 0444);
 module_param(rx_dropped, ulong, 0444);
 module_param(tx_dropped, ulong, 0444);
 module_param(pit_seq_resync, ulong, 0444);
+module_param(rx_partial_dropped, ulong, 0444);
 
 static int dpmaif_stop_locked(struct dpmaif_device *device)
 {
@@ -313,22 +315,47 @@ static int dpmaif_receive(struct dpmaif_device *device)
 			device->dummy_count++;
 			device->dummy_reload |= !!(le32_to_cpu(entry->word[3]) & BIT(23));
 		} else if (info.message) {
-			if (device->rx_packet)
-				return -EPROTO;
+			/*
+			 * Mobility (cell handover) or a dropped PIT tail can leave a
+			 * partial frame unfinished. Drop the stale partial skb and
+			 * start the new message instead of halting the DMA device.
+			 */
+			if (device->rx_packet) {
+				dev_kfree_skb(device->rx_packet);
+				device->rx_packet = NULL;
+				rx_partial_dropped++;
+			}
 			device->rx_message = true;
 			device->rx_channel = info.channel;
 			device->rx_drop = info.drop || info.error;
 		} else {
 			result = dpmaif_receive_payload(device, &info);
 			if (result) {
-				dev_err(&device->platform->dev,
-					"PIT error=%d idx=%u wr=%u words=%08x/%08x/%08x/%08x\n",
+				/*
+				 * Never permanently stop the data path for a malformed
+				 * or orphaned payload descriptor. Release any half-built
+				 * skb, retire this BAT buffer so the ring keeps recycling,
+				 * and keep consuming PIT entries.
+				 */
+				dev_err_ratelimited(&device->platform->dev,
+					"PIT skip payload error=%d idx=%u wr=%u words=%08x/%08x/%08x/%08x\n",
 					result, device->pit_read, write_index,
 					le32_to_cpu(entry->word[0]),
 					le32_to_cpu(entry->word[1]),
 					le32_to_cpu(entry->word[2]),
 					le32_to_cpu(entry->word[3]));
-				return result;
+				if (device->rx_packet) {
+					dev_kfree_skb(device->rx_packet);
+					device->rx_packet = NULL;
+				}
+				device->rx_message = false;
+				if (info.buffer_id < CANNON_DPMAIF_BAT_ENTRIES) {
+					struct dpmaif_buffer *b =
+						device->bat[info.fragment].buffers[info.buffer_id];
+					if (b)
+						b->consumed = true;
+				}
+				rx_partial_dropped++;
 			}
 		}
 		device->pit_read = (device->pit_read + 1) % CANNON_DPMAIF_PIT_ENTRIES;
@@ -642,17 +669,18 @@ static int dpmaif_get_status(char *buffer, const struct kernel_param *parameter)
 	if (!device)
 		return sysfs_emit(buffer, "nodev\n");
 	return sysfs_emit(buffer,
-		"run=%d fault=%d err=%d ready=%d md_pit_init=0x%08x arb0=0x%08x ul_dbg2=0x%08x pit_sta2=0x%08x pit_sta3=0x%08x pit_rd=%u seq=%u irq=%lu tx=%lu/%luB reclaim=%lu drop=%lu rx=%lu/%luB frag=%lu dummy=%lu drop=%lu\n",
-		READ_ONCE(running), READ_ONCE(faulted), last_error,
-		dpmaif_hw_start_ready(&device->hw),
-		readl(device->hw.md_misc + NRL2_DPMAIF_PD_MD_DL_RB_PIT_INIT),
-		readl(device->hw.ao + NRL2_DPMAIF_AO_UL_CHNL_ARB0),
-		readl(device->hw.pd + DPMAIF_PD_UL_DBG_STA2),
-		readl(device->hw.ao + 0x400 + DPMAIF_AO_DL_PIT_STA2),
-		readl(device->hw.ao + 0x400 + DPMAIF_AO_DL_PIT_STA3),
-		device->pit_read, device->pit_sequence,
-		interrupts, tx_packets, tx_bytes, tx_reclaimed, tx_dropped,
-		rx_packets, rx_bytes, rx_fragments, rx_dummies, rx_dropped);
+			"run=%d fault=%d err=%d ready=%d md_pit_init=0x%08x arb0=0x%08x ul_dbg2=0x%08x pit_sta2=0x%08x pit_sta3=0x%08x pit_rd=%u seq=%u irq=%lu tx=%lu/%luB reclaim=%lu drop=%lu rx=%lu/%luB frag=%lu dummy=%lu drop=%lu partial_drop=%lu\n",
+			READ_ONCE(running), READ_ONCE(faulted), last_error,
+			dpmaif_hw_start_ready(&device->hw),
+			readl(device->hw.md_misc + NRL2_DPMAIF_PD_MD_DL_RB_PIT_INIT),
+			readl(device->hw.ao + NRL2_DPMAIF_AO_UL_CHNL_ARB0),
+			readl(device->hw.pd + DPMAIF_PD_UL_DBG_STA2),
+			readl(device->hw.ao + 0x400 + DPMAIF_AO_DL_PIT_STA2),
+			readl(device->hw.ao + 0x400 + DPMAIF_AO_DL_PIT_STA3),
+			device->pit_read, device->pit_sequence,
+			interrupts, tx_packets, tx_bytes, tx_reclaimed, tx_dropped,
+			rx_packets, rx_bytes, rx_fragments, rx_dummies, rx_dropped,
+			rx_partial_dropped);
 }
 
 static const struct kernel_param_ops dpmaif_status_ops = {
