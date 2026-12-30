@@ -102,6 +102,7 @@ jobs:
           cp modules/cannon-ccci.ko work/out/cannon-ccci.ko
           cp modules/cannon-dpmaif.ko work/out/cannon-dpmaif.ko
           cp modules/cannon-fan53870.ko work/out/cannon-fan53870.ko
+          cp modules/camsv/cannon-camsv.ko work/out/cannon-camsv.ko
           for f in work/build/drivers/media/platform/mediatek/camsv/*.ko \
                    work/build/drivers/media/platform/mediatek/isp/*.ko \
                    work/build/drivers/media/common/videobuf2/*.ko \
