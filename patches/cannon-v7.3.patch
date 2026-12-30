@@ -226,7 +226,7 @@
 
 --- a/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
-@@ -0,0 +1,956 @@
+@@ -0,0 +1,957 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/dts-v1/;
 +
@@ -1121,7 +1121,8 @@
 +			};
 +		};
 +	};
-+};+
++};
++
 +&reserved_memory {
 +	cam0_cma: cam0-cma {
 +		compatible = "shared-dma-pool";
