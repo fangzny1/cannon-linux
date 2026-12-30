@@ -9,20 +9,31 @@
 
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/regulator/consumer.h>
 
 #define FAN53870_ADDR		0x35
 #define FAN53870_REG_PID	0x00
 #define FAN53870_REG_HW_REV	0x01
-#define FAN53870_REG_UVLO	0x02
-#define FAN53870_REG_ENABLE	0x0e
-#define FAN53870_REG_LDO1_V	0x03 /* 0x03..0x09 = LDO1..LDO7 */
+#define FAN53870_REG_IOUT	0x02
+#define FAN53870_REG_ENABLE	0x03 /* bits 0..6 = LDO1..LDO7 enable */
+#define FAN53870_REG_LDO1_V	0x04 /* 0x04..0x0a = LDO1..LDO7 VOUT */
+#define FAN53870_REG_LDO7_SEQ	0x0e
 
 static int bus_num = 15;
 module_param(bus_num, int, 0444);
 MODULE_PARM_DESC(bus_num, "Dynamic I2C bus number for i2c9 (default 15)");
 
+static bool enable_vcamio;
+module_param(enable_vcamio, bool, 0444);
+MODULE_PARM_DESC(enable_vcamio, "Enable MT6359 vcamio 1.8V regulator while loaded");
+
+static bool apply_stock_v;
+module_param(apply_stock_v, bool, 0444);
+MODULE_PARM_DESC(apply_stock_v, "Program stock FAN53870 LDO1..7 voltages on init");
+
 static unsigned int ldo_mask;
 static struct i2c_client *fan_client;
+static struct regulator *vcamio_reg;
 
 static int fan_dump_regs(struct i2c_client *c)
 {
@@ -38,7 +49,7 @@ static int fan_dump_regs(struct i2c_client *c)
 	dev_info(&c->dev,
 		 "FAN53870@0x%02x pid=0x%02x rev=0x%02x en=0x%02x LDO1-7=%02x %02x %02x %02x %02x %02x %02x\n",
 		 c->addr, vals[0], vals[1], vals[FAN53870_REG_ENABLE],
-		 vals[3], vals[4], vals[5], vals[6], vals[7], vals[8], vals[9]);
+		 vals[4], vals[5], vals[6], vals[7], vals[8], vals[9], vals[10]);
 	ldo_mask = vals[FAN53870_REG_ENABLE];
 	return 0;
 }
@@ -96,9 +107,38 @@ static int __init cannon_fan53870_init(void)
 		fan_client = NULL;
 		return ret;
 	}
+	if (apply_stock_v) {
+		static const u8 stock_v[7] = { 0x8f, 0x95, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2 };
+		int i;
+
+		for (i = 0; i < 7; i++)
+			i2c_smbus_write_byte_data(fan_client, FAN53870_REG_LDO1_V + i, stock_v[i]);
+	}
+	if (enable_vcamio) {
+		struct regulator *reg = regulator_get_optional(NULL, "vcamio");
+
+		if (!IS_ERR(reg)) {
+			if (regulator_get_voltage(reg) != 1800000)
+				regulator_set_voltage(reg, 1800000, 1800000);
+			if (!regulator_enable(reg)) {
+				vcamio_reg = reg;
+				dev_info(&fan_client->dev, "vcamio 1.8V enabled\n");
+			} else {
+				dev_warn(&fan_client->dev, "vcamio enable failed\n");
+				regulator_put(reg);
+			}
+		} else {
+			dev_warn(&fan_client->dev, "vcamio get failed: %ld\n", PTR_ERR(reg));
+		}
+	}
 	ret = fan_dump_regs(fan_client);
 	if (ret) {
 		dev_err(&fan_client->dev, "FAN53870 reg read failed: %d\n", ret);
+		if (vcamio_reg) {
+			regulator_disable(vcamio_reg);
+			regulator_put(vcamio_reg);
+			vcamio_reg = NULL;
+		}
 		i2c_unregister_device(fan_client);
 		fan_client = NULL;
 		return ret;
@@ -109,8 +149,14 @@ static int __init cannon_fan53870_init(void)
 static void __exit cannon_fan53870_exit(void)
 {
 	if (fan_client) {
+		i2c_smbus_write_byte_data(fan_client, FAN53870_REG_ENABLE, 0x00);
 		i2c_unregister_device(fan_client);
 		fan_client = NULL;
+	}
+	if (vcamio_reg) {
+		regulator_disable(vcamio_reg);
+		regulator_put(vcamio_reg);
+		vcamio_reg = NULL;
 	}
 }
 
