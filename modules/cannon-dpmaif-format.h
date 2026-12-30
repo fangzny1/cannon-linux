@@ -36,7 +36,7 @@ struct cannon_dpmaif_pit {
 };
 
 struct cannon_dpmaif_drb {
-	__le32 word[4];
+	__le32 word[2]; /* MT6853 / MT6297 DPMAIF DRB is 8 bytes (2 x u32) */
 };
 
 struct cannon_dpmaif_rx_info {
@@ -118,7 +118,11 @@ static inline int cannon_dpmaif_rx_bounds(const struct cannon_dpmaif_rx_info *in
 	return 0;
 }
 
-/* ULQ_STA0 >> 16 reports 8-byte units; each DRB is 16 bytes (2 units). */
+/*
+ * ULQ_STA0 >> 16 reports 4-byte word units; each DRB is 8 bytes (2 units).
+ * Matches stock dpmaif_drv_v3: DRBSIZE_ADDRH = (entries * 8) / 4 = entries * 2,
+ * and ULQ_ADD_DESC_CH = BIT(31) | 4 for a 2-DRB (MSG + PD) packet.
+ */
 static inline int cannon_dpmaif_drb_index(u32 hw_units, u32 *drb_idx)
 {
 	if (hw_units & 1U)
@@ -133,17 +137,21 @@ static inline int cannon_dpmaif_encode_tx(struct cannon_dpmaif_drb entries[2],
 	if (!len || len > 0xffff || upper_32_bits(addr) > 0xff)
 		return -EINVAL;
 
-	/* MSG DRB: DTYP=1 (MSG), CONT=1, data_len=len; msg_hdr: L4_CHK=1, channel, count_l=len */
+	/*
+	 * MT6853 / MT6297 8-byte dpmaif_drb_msg:
+	 *   word[0]: dtyp[1:0]=1, c_bit[2]=1, rsv[15:3]=0, packet_len[31:16]=len
+	 *   word[1]: count_l[15:0]=len, channel_id[23:16]=channel, network_type[26:24]=0
+	 */
 	entries[0].word[0] = cpu_to_le32((len << 16) | BIT(2) | 1U);
-	entries[0].word[1] = cpu_to_le32(BIT(29) | ((u32)channel << 16) | (len & 0xffff));
-	entries[0].word[2] = 0;
-	entries[0].word[3] = 0;
+	entries[0].word[1] = cpu_to_le32(((u32)channel << 16) | (len & 0xffff));
 
-	/* PD DRB: DTYP=0 (PD), CONT=0 (last), data_len=len */
-	entries[1].word[0] = cpu_to_le32(len << 16);
+	/*
+	 * MT6853 / MT6297 8-byte dpmaif_drb_pd:
+	 *   word[0]: dtyp[1:0]=0, c_bit[2]=0, rsv[7:3]=0, data_addr_ext[15:8], data_len[31:16]=len
+	 *   word[1]: p_data_addr (low 32 bits)
+	 */
+	entries[1].word[0] = cpu_to_le32((len << 16) | ((upper_32_bits(addr) & 0xff) << 8));
 	entries[1].word[1] = cpu_to_le32(lower_32_bits(addr));
-	entries[1].word[2] = cpu_to_le32(upper_32_bits(addr));
-	entries[1].word[3] = 0;
 
 	return 0;
 }
