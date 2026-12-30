@@ -198,6 +198,38 @@ static int force_seninf = -1;
 module_param(force_seninf, int, 0644);
 MODULE_PARM_DESC(force_seninf, "override SENINF block index 0..5 (-1=path default)");
 
+static int csi_en = -1;
+module_param(csi_en, int, 0644);
+MODULE_PARM_DESC(csi_en, "override SENINF_CSI2_EN (0x0a00), e.g. 0xf=4L, 0x3=2L, 0x1=1L (-1=default)");
+
+static int phy_4lane;
+module_param(phy_4lane, int, 0644);
+MODULE_PARM_DESC(phy_4lane, "PHY table override: 0=path default, 1=front4L->PHY0, 2=rear4L->PHY0, 3=front4L->PHY1, 4=rear4L->PHY2");
+
+static int seninf_4lane;
+module_param(seninf_4lane, int, 0644);
+MODULE_PARM_DESC(seninf_4lane, "1=also apply 4-lane CSI2 extra regs (0xad0/0xad4/0xae0) and patch 0xd28/0xda4");
+
+static int phy_lane_map = -1;
+module_param(phy_lane_map, int, 0644);
+MODULE_PARM_DESC(phy_lane_map, "override PHY+0x2058 lane swap (-1=table default)");
+
+static int phy_settle = -1;
+module_param(phy_settle, int, 0644);
+MODULE_PARM_DESC(phy_settle, "override PHY+0x20a0 HS settle/term (-1=table default)");
+
+static int phy_mode_2000 = -1;
+module_param(phy_mode_2000, int, 0644);
+MODULE_PARM_DESC(phy_mode_2000, "override PHY+0x2000 D-PHY mode (-1=table default)");
+
+static int force_mux_opt = -1;
+module_param(force_mux_opt, int, 0644);
+MODULE_PARM_DESC(force_mux_opt, "override SENINF_CAM_MUX5_OPT (-1=default 0x002b0003)");
+
+static int force_mux_src = -1;
+module_param(force_mux_src, int, 0644);
+MODULE_PARM_DESC(force_mux_src, "override cam mux 5 source (SENINF mux idx, -1=default)");
+
 
 
 /* Unpacked Bayer RAW10: one 16-bit word per pixel, 10-bit value in the low
@@ -378,6 +410,8 @@ static bool mtk_camsv_is_gc02(int path)
 /* SENINF instance block offset of the streaming sensor. */
 static u32 mtk_camsv_seninf_off(int path)
 {
+	if (force_seninf >= 0 && force_seninf <= 5)
+		return (u32)force_seninf * 0x1000;
 	switch (path) {
 	case MTK_CAMSV_PATH_OV16A10:
 		return 0x4000;	/* seninf5 */
@@ -387,6 +421,33 @@ static u32 mtk_camsv_seninf_off(int path)
 		return 0x1000;	/* seninf2 */
 	default:
 		return SENINF3_OFF;	/* seninf3 */
+	}
+}
+
+static u32 mtk_camsv_phy_dst_base(int path)
+{
+	if (phy_4lane == 1 || phy_4lane == 2)
+		return 0x0000;
+	if (phy_4lane == 3)
+		return 0x4000;
+	if (phy_4lane == 4)
+		return 0x8000;
+	if (mtk_camsv_is_gc02(path))
+		return 0x0000;
+	if (path == MTK_CAMSV_PATH_OV16A10)
+		return 0x8000;
+	return 0x4000;
+}
+
+static void mtk_camsv_write_phy_rebased(void __iomem *base,
+					const struct mtk_camsv_reg *t, size_t n,
+					u32 src_base, u32 dst_base)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		if (t[i].off >= src_base && t[i].off < src_base + 0x4000)
+			writel(t[i].val, base + dst_base + (t[i].off - src_base));
 	}
 }
 
@@ -472,31 +533,67 @@ static void mtk_camsv_replay(struct mtk_camsv *camsv, int path)
 					   mt6853_seninf_gc02m1b_replay,
 					   ARRAY_SIZE(mt6853_seninf_gc02m1b_replay),
 					   mtk_camsv_seninf_skip, path);
-		mtk_camsv_write_table_skip(camsv->phy,
-					   mt6853_phy_gc02m1b_replay,
-					   ARRAY_SIZE(mt6853_phy_gc02m1b_replay),
-					   mtk_camsv_phy_skip, path);
+		if (!phy_4lane)
+			mtk_camsv_write_table_skip(camsv->phy,
+						   mt6853_phy_gc02m1b_replay,
+						   ARRAY_SIZE(mt6853_phy_gc02m1b_replay),
+						   mtk_camsv_phy_skip, path);
 		break;
 	case MTK_CAMSV_PATH_GC02K0:
 		mtk_camsv_write_table_skip(camsv->seninf,
 					   mt6853_seninf_gc02k0_replay,
 					   ARRAY_SIZE(mt6853_seninf_gc02k0_replay),
 					   mtk_camsv_seninf_skip, path);
-		mtk_camsv_write_table_skip(camsv->phy,
-					   mt6853_phy_gc02k0_replay,
-					   ARRAY_SIZE(mt6853_phy_gc02k0_replay),
-					   mtk_camsv_phy_skip, path);
+		if (!phy_4lane)
+			mtk_camsv_write_table_skip(camsv->phy,
+						   mt6853_phy_gc02k0_replay,
+						   ARRAY_SIZE(mt6853_phy_gc02k0_replay),
+						   mtk_camsv_phy_skip, path);
 		break;
 	default:
 		mtk_camsv_write_table_skip(camsv->seninf,
 					   mt6853_seninf_front_replay,
 					   ARRAY_SIZE(mt6853_seninf_front_replay),
 					   mtk_camsv_seninf_skip, path);
-		mtk_camsv_write_table_skip(camsv->phy,
-					   mt6853_phy_front_replay,
-					   ARRAY_SIZE(mt6853_phy_front_replay),
-					   mtk_camsv_phy_skip, path);
+		if (!phy_4lane)
+			mtk_camsv_write_table_skip(camsv->phy,
+						   mt6853_phy_front_replay,
+						   ARRAY_SIZE(mt6853_phy_front_replay),
+						   mtk_camsv_phy_skip, path);
 		break;
+	}
+
+	if (phy_4lane == 1) {
+		mtk_camsv_write_phy_rebased(camsv->phy, mt6853_phy_front_replay,
+					    ARRAY_SIZE(mt6853_phy_front_replay),
+					    0x4000, 0x0000);
+		dev_info(camsv->dev, "phy_4lane=1: rebased front PHY1->PHY0\n");
+	} else if (phy_4lane == 2) {
+		mtk_camsv_write_phy_rebased(camsv->phy, mt6853_phy_rear_replay,
+					    ARRAY_SIZE(mt6853_phy_rear_replay),
+					    0x8000, 0x0000);
+		dev_info(camsv->dev, "phy_4lane=2: rebased rear PHY2->PHY0\n");
+	} else if (phy_4lane == 3) {
+		mtk_camsv_write_phy_rebased(camsv->phy, mt6853_phy_front_replay,
+					    ARRAY_SIZE(mt6853_phy_front_replay),
+					    0x4000, 0x4000);
+		dev_info(camsv->dev, "phy_4lane=3: front PHY1\n");
+	} else if (phy_4lane == 4) {
+		mtk_camsv_write_phy_rebased(camsv->phy, mt6853_phy_rear_replay,
+					    ARRAY_SIZE(mt6853_phy_rear_replay),
+					    0x8000, 0x8000);
+		dev_info(camsv->dev, "phy_4lane=4: rear PHY2\n");
+	}
+
+	{
+		u32 pbase = mtk_camsv_phy_dst_base(path);
+
+		if (phy_lane_map >= 0)
+			writel((u32)phy_lane_map, camsv->phy + pbase + 0x2058);
+		if (phy_settle >= 0)
+			writel((u32)phy_settle, camsv->phy + pbase + 0x20a0);
+		if (phy_mode_2000 >= 0)
+			writel((u32)phy_mode_2000, camsv->phy + pbase + 0x2000);
 	}
 }
 
@@ -621,6 +718,32 @@ static void mtk_camsv_seninf_start(struct mtk_camsv *camsv, u32 w, u32 h,
 		dev_info(camsv->dev, "force_seninf=%d TOP_MUX_CTRL_0=0x%08x\n",
 			 force_seninf, v);
 	}
+	if (force_mux_src >= 0 && force_mux_src <= 15) {
+		v = readl(camsv->seninf + SENINF_CAM_MUX_SRC_SEL);
+		v = (v & ~0xff00U) | ((u32)force_mux_src << 8);
+		writel(v, camsv->seninf + SENINF_CAM_MUX_SRC_SEL);
+	}
+	if (force_mux_opt >= 0)
+		writel((u32)force_mux_opt, camsv->seninf + SENINF_CAM_MUX5_OPT);
+	{
+		u32 soff = mtk_camsv_seninf_off(path);
+		int si;
+
+		if (seninf_4lane) {
+			writel(0x00420000, camsv->seninf + soff + 0x0ad0);
+			writel(0x0ff0002b, camsv->seninf + soff + 0x0ad4);
+			writel(0x00020000, camsv->seninf + soff + 0x0ae0);
+			writel(0x00000001, camsv->seninf + soff + 0x0200);
+			writel(0x00000001, camsv->seninf + soff + 0x0210);
+			writel(((w / 8 - 1) << 16), camsv->seninf + 0x0d28);
+			writel(0x005ba400, camsv->seninf + 0x0da4);
+		}
+		if (csi_en >= 0)
+			writel((u32)csi_en, camsv->seninf + soff + SENINF_CSI2_EN);
+		/* Clear stale CSI2 IRQ status across all instances before s_stream(1). */
+		for (si = 0; si < 6; si++)
+			writel(0xffffffff, camsv->seninf + si * 0x1000 + SENINF_CSI2_IRQ_ST);
+	}
 }
 
 static void mtk_camsv_hw_start(struct mtk_camsv *camsv, dma_addr_t dma_addr)
@@ -717,22 +840,33 @@ static void mtk_camsv_dump(struct mtk_camsv *camsv, const char *tag)
 		 readl(camsv->base + CAMSV_IMGO_FBC),
 		 readl(camsv->base + 0x760));
 	dev_info(camsv->dev,
-		 "%s: SENINF mux_src=0x%08x mux_en=0x%08x opt5=0x%08x size5=0x%08x sz0=0x%08x sz1=0x%08x\n",
+		 "%s: SENINF mux_src=0x%08x mux_en=0x%08x opt5=0x%08x size5=0x%08x res0=0x%08x res5=0x%08x\n",
 		 tag,
 		 readl(camsv->seninf + SENINF_CAM_MUX_SRC_SEL),
 		 readl(camsv->seninf + SENINF_CAM_MUX_EN),
 		 readl(camsv->seninf + SENINF_CAM_MUX5_OPT),
 		 readl(camsv->seninf + SENINF_CAM_MUX5_CHK_SIZE),
-		 readl(camsv->seninf + SENINF_MUX0_CHK_SIZE),
-		 readl(camsv->seninf + SENINF_MUX1_CHK_SIZE));
-	dev_info(camsv->dev,
-		 "%s: SENINF3 ctrl=0x%08x csi2_ctrl=0x%08x csi2_en=0x%08x irq=0x%08x pkt=0x%08x\n",
-		 tag,
-		 readl(camsv->seninf + SENINF3_OFF + 0x200),
-		 readl(camsv->seninf + SENINF3_OFF + 0x210),
-		 readl(camsv->seninf + SENINF3_OFF + SENINF_CSI2_EN),
-		 readl(camsv->seninf + SENINF3_OFF + SENINF_CSI2_IRQ_ST),
-		 readl(camsv->seninf + SENINF3_OFF + SENINF_CSI2_PKT_CNT));
+		 readl(camsv->seninf + SENINF_MUX1_CHK_SIZE),
+		 readl(camsv->seninf + 0x0558));
+	{
+		u32 soff = mtk_camsv_seninf_off(camsv->path);
+		u32 pbase = mtk_camsv_phy_dst_base(camsv->path);
+
+		dev_info(camsv->dev,
+			 "%s: SENINF@0x%x ctrl=0x%08x csi2_ctrl=0x%08x csi2_en=0x%08x irq=0x%08x pkt=0x%08x m0_sz=0x%08x PHY@0x%x 00=0x%08x 1000=0x%08x 2000=0x%08x 20a0=0x%08x\n",
+			 tag, soff,
+			 readl(camsv->seninf + soff + 0x200),
+			 readl(camsv->seninf + soff + 0x210),
+			 readl(camsv->seninf + soff + SENINF_CSI2_EN),
+			 readl(camsv->seninf + soff + SENINF_CSI2_IRQ_ST),
+			 readl(camsv->seninf + soff + SENINF_CSI2_PKT_CNT),
+			 readl(camsv->seninf + 0x0d28),
+			 pbase,
+			 readl(camsv->phy + pbase + 0x0000),
+			 readl(camsv->phy + pbase + 0x1000),
+			 readl(camsv->phy + pbase + 0x2000),
+			 readl(camsv->phy + pbase + 0x20a0));
+	}
 }
 
 /* ---------------------------------------------------------------------- */
