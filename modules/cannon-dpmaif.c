@@ -612,6 +612,24 @@ static int dpmaif_set_run(const char *value, const struct kernel_param *paramete
 		result = -EBUSY;
 		goto unlock;
 	}
+	/*
+	 * Clear leftover PIT descriptors published before a prior abnormal DMA
+	 * stop or module reload. When MD PIT init (bit7) is set but AO still has
+	 * unpublished PIT entries (PIT_STA2 != 0), realign PIT write/read indices
+	 * via the hardware PIT reload primitive before starting DMA.
+	 */
+	if (readl(device->hw.md_misc + NRL2_DPMAIF_PD_MD_DL_RB_PIT_INIT) & BIT(7)) {
+		u32 sta2 = readl(device->hw.ao + 0x400 + DPMAIF_AO_DL_PIT_STA2);
+		u32 stale = sta2 & 0xffff;
+
+		if (stale > 0 && stale < 64) {
+			device->dummy_count = stale;
+			dpmaif_hw_reload_dummy(&device->hw, stale);
+			device->dummy_count = 0;
+			device->pit_read = sta2 >> 16;
+			msleep(20);
+		}
+	}
 	if (!dpmaif_hw_start_ready(&device->hw)) {
 		dev_err(&device->platform->dev,
 			"DMA start requires MD receive init (md_dl_rb_pit_init bit7) and idle AP queues\n");
