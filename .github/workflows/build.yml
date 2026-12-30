@@ -150,11 +150,7 @@ jobs:
             work/out/cannon-rt.dtb
             work/out/initramfs-persist.cpio.gz
             work/out/cannon-boot.img
-            work/out/cannon-md-probe.ko
-            work/out/cannon-md-loader.ko
-            work/out/cannon-ccci.ko
-            work/out/cannon-dpmaif.ko
-            work/out/cannon-fan53870.ko
+            work/out/*.ko
             work/out/SHA256SUMS.txt
           retention-days: 30
 
