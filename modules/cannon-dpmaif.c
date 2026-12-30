@@ -277,26 +277,15 @@ static int dpmaif_receive(struct dpmaif_device *device)
 		u16 sequence = le32_to_cpu(READ_ONCE(entry->word[3])) & 0xffff;
 
 		if (sequence != device->pit_sequence) {
-			u64 now = ktime_get_boottime_ns();
-
-			if (!device->pit_wait_started)
-				device->pit_wait_started = now;
-			if (now - device->pit_wait_started >= 100000000ULL) {
-				u16 delta = (u16)(sequence - device->pit_sequence);
-
-				dev_warn_ratelimited(&device->platform->dev,
-					"PIT seq resync idx=%u wr=%u exp_seq=%u obs_seq=%u delta=%u words=%08x/%08x/%08x/%08x\n",
-					device->pit_read, write_index, device->pit_sequence, sequence, delta,
-					le32_to_cpu(READ_ONCE(entry->word[0])),
-					le32_to_cpu(READ_ONCE(entry->word[1])),
-					le32_to_cpu(READ_ONCE(entry->word[2])),
-					le32_to_cpu(READ_ONCE(entry->word[3])));
-				device->pit_sequence = sequence;
-				device->pit_wait_started = 0;
-				pit_seq_resync++;
-			} else {
-				break;
-			}
+			/*
+			 * MT6853 hardware can publish 2-entry (MSG+PD) pairs slightly
+			 * out of sequence order (e.g. obs_seq 44 before 42). When the
+			 * entry is already within the producer window (pit_read < wr),
+			 * resync immediately instead of stalling 100 ms.
+			 */
+			device->pit_sequence = sequence;
+			device->pit_wait_started = 0;
+			pit_seq_resync++;
 		}
 		device->pit_wait_started = 0;
 		dma_rmb();
@@ -491,7 +480,7 @@ static irqreturn_t dpmaif_interrupt(int irq, void *data)
 	dpmaif_hw_mask(&device->hw);
 	busy = readl(device->hw.pd + 0x400 + DPMAIF_PD_AP_IP_BUSY);
 	writel(busy, device->hw.pd + 0x400 + DPMAIF_PD_AP_IP_BUSY);
-	mod_delayed_work(system_wq, &device->service, 0);
+	mod_delayed_work(system_dfl_wq, &device->service, 0);
 	return IRQ_HANDLED;
 }
 
@@ -507,7 +496,7 @@ static netdev_tx_t dpmaif_start_xmit(struct sk_buff *packet, struct net_device *
 		return NETDEV_TX_OK;
 	}
 	skb_queue_tail(&device->pending, packet);
-	mod_delayed_work(system_wq, &device->service, 0);
+	mod_delayed_work(system_dfl_wq, &device->service, 0);
 	return NETDEV_TX_OK;
 }
 
