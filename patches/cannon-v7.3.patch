@@ -3631,3 +3631,104 @@
 -MODULE_DESCRIPTION("Awinic AW87339 audio amplifier driver");
 +MODULE_DESCRIPTION("Awinic AW87339/AW87359/AW87519 audio amplifier driver");
  MODULE_LICENSE("GPL");
+--- a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/platform.c
++++ b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/platform.c
+@@ -170,11 +170,11 @@
+ 		return NOTIFY_DONE;
+ 	}
+ 
+-	if ((strncmp(prDev->name, "p2p", 3) != 0)
+-	    && (strncmp(prDev->name, "wlan", 4) != 0)) {
+-		/* DBGLOG(REQ, INFO, ("netdev_event: xxx\n")); */
+-		return NOTIFY_DONE;
+-	}
++	if (!dev_net(prDev) || !net_eq(dev_net(prDev), &init_net))
++		return NOTIFY_DONE;
++
++	if (prDev->netdev_ops != wlanGetNdevOps())
++		return NOTIFY_DONE;
+ #if 0				/* CFG_SUPPORT_PASSPOINT */
+ 	{
+ 		/* printk(KERN_INFO
+@@ -184,11 +184,9 @@
+ 	}
+ #endif /* CFG_SUPPORT_PASSPOINT */
+ 
+-	prGlueInfo = *((struct GLUE_INFO **) netdev_priv(prDev));
+-	if (prGlueInfo == NULL) {
+-		DBGLOG(REQ, INFO, "netdev_event: prGlueInfo is empty.\n");
+-		return NOTIFY_DONE;
+-	}
++	prGlueInfo = wlanGetGlueInfoForDev(prDev);
++	if (prGlueInfo == NULL)
++		return NOTIFY_DONE;
+ 
+ 	if (prGlueInfo->fgIsInSuspendMode == FALSE) {
+ 		/* DBGLOG(REQ, INFO,
+@@ -487,11 +485,11 @@
+ 	if (!dev)
+ 		return NOTIFY_DONE;
+ 
+-	if ((strncmp(dev->name, "wlan", 4) != 0) &&
+-			(strncmp(dev->name, "p2p", 3) != 0) &&
+-			(strncmp(dev->name, "ap", 2) != 0)) {
+-		return NOTIFY_DONE;
+-	}
++	if (!dev_net(dev) || !net_eq(dev_net(dev), &init_net))
++		return NOTIFY_DONE;
++
++	if (dev->netdev_ops != wlanGetNdevOps())
++		return NOTIFY_DONE;
+ 
+ 	DBGLOG(REQ, TRACE, "%s's new state: %lu %s.\n",
+ 			dev->name, state, apucDebugNetdevState[state]);
+--- a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/gl_init.c
+@@ -78,6 +78,7 @@
+ #include "wlan_lib.h"
+ #include "gl_wext.h"
+ #include "gl_cfg80211.h"
++#include <linux/uaccess.h>
+ #include "precomp.h"
+ #if CFG_SUPPORT_AGPS_ASSIST
+ #include "gl_kal.h"
+@@ -1494,6 +1495,29 @@
+  *            FALSE: wlan is not started yet
+  */
+ /*---------------------------------------------------------------------------*/
++/* Safely fetch GLUE_INFO only for gen4m-owned net_devices. Guarded against
++ * container veth interfaces named wlan0 when processing global notifiers.
++ */
++struct GLUE_INFO *wlanGetGlueInfoForDev(struct net_device *prDev)
++{
++	struct GLUE_INFO *g = NULL;
++	struct net_device *owner = NULL;
++
++	if (!prDev || !dev_net(prDev) || !net_eq(dev_net(prDev), &init_net))
++		return NULL;
++	if (prDev->netdev_ops != wlanGetNdevOps())
++		return NULL;
++	if (copy_from_kernel_nofault(&g, netdev_priv(prDev), sizeof(g)) != 0)
++		return NULL;
++	if (!g)
++		return NULL;
++	if (copy_from_kernel_nofault(&owner, g, sizeof(owner)) != 0)
++		return NULL;
++	if (owner != prDev)
++		return NULL;
++	return g;
++}
++
+ struct GLUE_INFO *wlanGetGlueInfo(void)
+ {
+ 	struct net_device *prDev = NULL;
+--- a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/include/gl_os.h
++++ b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/include/gl_os.h
+@@ -1414,6 +1414,7 @@
+ #endif
+ 
+ struct GLUE_INFO *wlanGetGlueInfo(void);
++struct GLUE_INFO *wlanGetGlueInfoForDev(struct net_device *prDev);
+ #if KERNEL_VERSION(5, 4, 0) <= LINUX_VERSION_CODE
+ u16 wlanSelectQueue(struct net_device *dev,
+ 		    struct sk_buff *skb,
