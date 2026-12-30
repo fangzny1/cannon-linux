@@ -107,6 +107,7 @@ static unsigned long tx_bytes;
 static unsigned long tx_reclaimed;
 static unsigned long rx_dropped;
 static unsigned long tx_dropped;
+static unsigned long pit_seq_resync;
 
 module_param(netif, uint, 0444);
 module_param(tx_queue, uint, 0644);
@@ -125,6 +126,7 @@ module_param(tx_bytes, ulong, 0444);
 module_param(tx_reclaimed, ulong, 0444);
 module_param(rx_dropped, ulong, 0444);
 module_param(tx_dropped, ulong, 0444);
+module_param(pit_seq_resync, ulong, 0444);
 
 static int dpmaif_stop_locked(struct dpmaif_device *device)
 {
@@ -203,10 +205,15 @@ static int dpmaif_receive_payload(struct dpmaif_device *device,
 	result = cannon_dpmaif_rx_bounds(info, buffer->address, queue->size, &offset);
 	if (result)
 		return result;
-	if (!info->fragment && device->rx_packet)
-		return -EPROTO;
-	if (info->fragment && !device->rx_packet)
-		return -EPROTO;
+	if (!info->fragment && device->rx_packet) {
+		dev_kfree_skb(device->rx_packet);
+		device->rx_packet = NULL;
+	}
+	if (info->fragment && !device->rx_packet) {
+		buffer->consumed = true;
+		rx_dropped++;
+		return 0;
+	}
 	if (!info->fragment) {
 		device->rx_packet = alloc_skb(CANNON_DPMAIF_PACKET_BUF_SIZE + NET_IP_ALIGN,
 					      GFP_KERNEL);
@@ -274,17 +281,22 @@ static int dpmaif_receive(struct dpmaif_device *device)
 
 			if (!device->pit_wait_started)
 				device->pit_wait_started = now;
-			if (now - device->pit_wait_started >= 2000000000ULL) {
-				dev_err(&device->platform->dev,
-					"PIT publish timeout idx=%u wr=%u exp_seq=%u obs_seq=%u words=%08x/%08x/%08x/%08x\n",
-					device->pit_read, write_index, device->pit_sequence, sequence,
+			if (now - device->pit_wait_started >= 100000000ULL) {
+				u16 delta = (u16)(sequence - device->pit_sequence);
+
+				dev_warn_ratelimited(&device->platform->dev,
+					"PIT seq resync idx=%u wr=%u exp_seq=%u obs_seq=%u delta=%u words=%08x/%08x/%08x/%08x\n",
+					device->pit_read, write_index, device->pit_sequence, sequence, delta,
 					le32_to_cpu(READ_ONCE(entry->word[0])),
 					le32_to_cpu(READ_ONCE(entry->word[1])),
 					le32_to_cpu(READ_ONCE(entry->word[2])),
 					le32_to_cpu(READ_ONCE(entry->word[3])));
-				return -ETIMEDOUT;
+				device->pit_sequence = sequence;
+				device->pit_wait_started = 0;
+				pit_seq_resync++;
+			} else {
+				break;
 			}
-			break;
 		}
 		device->pit_wait_started = 0;
 		dma_rmb();
