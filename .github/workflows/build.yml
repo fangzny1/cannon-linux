@@ -105,6 +105,7 @@ jobs:
           for f in work/build/drivers/media/platform/mediatek/camsv/*.ko \
                    work/build/drivers/media/platform/mediatek/isp/*.ko \
                    work/build/drivers/media/common/videobuf2/*.ko \
+                   work/build/drivers/clk/mediatek/*.ko \
                    work/build/drivers/media/i2c/ov8856.ko; do
             [ -f "$f" ] && cp "$f" work/out/
           done
