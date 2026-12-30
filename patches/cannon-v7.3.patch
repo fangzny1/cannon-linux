@@ -226,7 +226,7 @@
 
 --- a/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
-@@ -0,0 +1,954 @@
+@@ -0,0 +1,955 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/dts-v1/;
 +
@@ -1126,6 +1126,7 @@
 +		reusable;
 +		size = <0x0 0x08000000>;
 +		alignment = <0x0 0x00400000>;
++		alloc-ranges = <0x0 0x80000000 0x0 0x70000000>;
 +	};
 +};
 +
