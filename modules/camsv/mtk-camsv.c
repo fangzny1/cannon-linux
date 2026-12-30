@@ -230,26 +230,54 @@ static int force_mux_src = -1;
 module_param(force_mux_src, int, 0644);
 MODULE_PARM_DESC(force_mux_src, "override cam mux 5 source (SENINF mux idx, -1=default)");
 
-static int phy_0000 = -1;
-module_param(phy_0000, int, 0644);
-static int phy_1000 = -1;
-module_param(phy_1000, int, 0644);
-static int phy_2004 = -1;
-module_param(phy_2004, int, 0644);
-static int phy_2030 = -1;
-module_param(phy_2030, int, 0644);
-static int phy_2034 = -1;
-module_param(phy_2034, int, 0644);
-static int phy_0020 = -1;
-module_param(phy_0020, int, 0644);
-static int phy_1020 = -1;
-module_param(phy_1020, int, 0644);
-static int phy_0008 = -1;
-module_param(phy_0008, int, 0644);
-static int phy_000c = -1;
-module_param(phy_000c, int, 0644);
-static int phy_0010 = -1;
-module_param(phy_0010, int, 0644);
+static uint phy_0000;
+static bool phy_0000_set;
+module_param(phy_0000, uint, 0644);
+module_param(phy_0000_set, bool, 0644);
+static uint phy_1000;
+static bool phy_1000_set;
+module_param(phy_1000, uint, 0644);
+module_param(phy_1000_set, bool, 0644);
+static uint phy_2004;
+static bool phy_2004_set;
+module_param(phy_2004, uint, 0644);
+module_param(phy_2004_set, bool, 0644);
+static uint phy_2030;
+static bool phy_2030_set;
+module_param(phy_2030, uint, 0644);
+module_param(phy_2030_set, bool, 0644);
+static uint phy_2034;
+static bool phy_2034_set;
+module_param(phy_2034, uint, 0644);
+module_param(phy_2034_set, bool, 0644);
+static uint phy_0020;
+static bool phy_0020_set;
+module_param(phy_0020, uint, 0644);
+module_param(phy_0020_set, bool, 0644);
+static uint phy_1020;
+static bool phy_1020_set;
+module_param(phy_1020, uint, 0644);
+module_param(phy_1020_set, bool, 0644);
+static uint phy_0008;
+static bool phy_0008_set;
+module_param(phy_0008, uint, 0644);
+module_param(phy_0008_set, bool, 0644);
+static uint phy_000c;
+static bool phy_000c_set;
+module_param(phy_000c, uint, 0644);
+module_param(phy_000c_set, bool, 0644);
+static uint phy_0010;
+static bool phy_0010_set;
+module_param(phy_0010, uint, 0644);
+module_param(phy_0010_set, bool, 0644);
+
+/* Generic patch arrays: alternating offset,value pairs inside phy / seninf windows. */
+static uint phy_poke[32];
+static int phy_poke_n;
+module_param_array(phy_poke, uint, &phy_poke_n, 0644);
+static uint seninf_poke[32];
+static int seninf_poke_n;
+module_param_array(seninf_poke, uint, &seninf_poke_n, 0644);
 
 
 
@@ -651,6 +679,7 @@ static void mtk_camsv_replay(struct mtk_camsv *camsv, int path)
 
 	{
 		u32 pbase = mtk_camsv_phy_dst_base(path);
+		int pi;
 
 		if (phy_lane_map >= 0)
 			writel((u32)phy_lane_map, camsv->phy + pbase + 0x2058);
@@ -658,26 +687,30 @@ static void mtk_camsv_replay(struct mtk_camsv *camsv, int path)
 			writel((u32)phy_settle, camsv->phy + pbase + 0x20a0);
 		if (phy_mode_2000 >= 0)
 			writel((u32)phy_mode_2000, camsv->phy + pbase + 0x2000);
-		if (phy_0000 >= 0)
-			writel((u32)phy_0000, camsv->phy + pbase + 0x0000);
-		if (phy_1000 >= 0)
-			writel((u32)phy_1000, camsv->phy + pbase + 0x1000);
-		if (phy_2004 >= 0)
-			writel((u32)phy_2004, camsv->phy + pbase + 0x2004);
-		if (phy_2030 >= 0)
-			writel((u32)phy_2030, camsv->phy + pbase + 0x2030);
-		if (phy_2034 >= 0)
-			writel((u32)phy_2034, camsv->phy + pbase + 0x2034);
-		if (phy_0020 >= 0)
-			writel((u32)phy_0020, camsv->phy + pbase + 0x0020);
-		if (phy_1020 >= 0)
-			writel((u32)phy_1020, camsv->phy + pbase + 0x1020);
-		if (phy_0008 >= 0)
-			writel((u32)phy_0008, camsv->phy + pbase + 0x0008);
-		if (phy_000c >= 0)
-			writel((u32)phy_000c, camsv->phy + pbase + 0x000c);
-		if (phy_0010 >= 0)
-			writel((u32)phy_0010, camsv->phy + pbase + 0x0010);
+		if (phy_0000_set)
+			writel(phy_0000, camsv->phy + pbase + 0x0000);
+		if (phy_1000_set)
+			writel(phy_1000, camsv->phy + pbase + 0x1000);
+		if (phy_2004_set)
+			writel(phy_2004, camsv->phy + pbase + 0x2004);
+		if (phy_2030_set)
+			writel(phy_2030, camsv->phy + pbase + 0x2030);
+		if (phy_2034_set)
+			writel(phy_2034, camsv->phy + pbase + 0x2034);
+		if (phy_0020_set)
+			writel(phy_0020, camsv->phy + pbase + 0x0020);
+		if (phy_1020_set)
+			writel(phy_1020, camsv->phy + pbase + 0x1020);
+		if (phy_0008_set)
+			writel(phy_0008, camsv->phy + pbase + 0x0008);
+		if (phy_000c_set)
+			writel(phy_000c, camsv->phy + pbase + 0x000c);
+		if (phy_0010_set)
+			writel(phy_0010, camsv->phy + pbase + 0x0010);
+		for (pi = 0; pi + 1 < phy_poke_n; pi += 2) {
+			if (phy_poke[pi] < 0xc000)
+				writel(phy_poke[pi + 1], camsv->phy + phy_poke[pi]);
+		}
 	}
 }
 
@@ -824,6 +857,10 @@ static void mtk_camsv_seninf_start(struct mtk_camsv *camsv, u32 w, u32 h,
 		}
 		if (csi_en >= 0)
 			writel((u32)csi_en, camsv->seninf + soff + SENINF_CSI2_EN);
+		for (si = 0; si + 1 < seninf_poke_n; si += 2) {
+			if (seninf_poke[si] < 0x8000)
+				writel(seninf_poke[si + 1], camsv->seninf + seninf_poke[si]);
+		}
 		/* Clear stale CSI2 IRQ status across all instances before s_stream(1). */
 		for (si = 0; si < 6; si++)
 			writel(0xffffffff, camsv->seninf + si * 0x1000 + SENINF_CSI2_IRQ_ST);
