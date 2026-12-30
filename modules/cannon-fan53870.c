@@ -43,6 +43,10 @@ static bool enable_mclk;
 module_param(enable_mclk, bool, 0444);
 MODULE_PARM_DESC(enable_mclk, "Enable 24MHz fcamtg{,2,3,4}_ck and GPIO49..52 mode 1");
 
+static unsigned int ldo_init_en;
+module_param(ldo_init_en, uint, 0444);
+MODULE_PARM_DESC(ldo_init_en, "Initial FAN53870 ENABLE bitmask on init (default 0x00)");
+
 static unsigned int ldo_mask;
 static struct i2c_client *fan_client;
 static struct regulator *vcamio_reg;
@@ -195,6 +199,8 @@ static int __init cannon_fan53870_init(void)
 		for (i = 0; i < 7; i++)
 			i2c_smbus_write_byte_data(fan_client, FAN53870_REG_LDO1_V + i, stock_v[i]);
 	}
+	if (ldo_init_en)
+		i2c_smbus_write_byte_data(fan_client, FAN53870_REG_ENABLE, (u8)(ldo_init_en & 0x7f));
 	if (enable_vcamio) {
 		struct regulator *reg = regulator_get_optional(NULL, "vcamio");
 

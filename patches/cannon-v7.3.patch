@@ -226,7 +226,7 @@
 
 --- a/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
-@@ -0,0 +1,894 @@
+@@ -0,0 +1,956 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/dts-v1/;
 +
@@ -236,6 +236,7 @@
 +#include <dt-bindings/pinctrl/mt65xx.h>
 +#include <dt-bindings/leds/common.h>
 +#include <dt-bindings/iio/adc/mediatek,mt6359-auxadc.h>
++#include <dt-bindings/media/video-interfaces.h>
 +#include "mt6853.dtsi"
 +#include "mt6359.dtsi"
 +#include "mt6853-cannon-memory.dtsi"
@@ -1120,7 +1121,69 @@
 +			};
 +		};
 +	};
++};+
++&reserved_memory {
++	cam0_cma: cam0-cma {
++		compatible = "shared-dma-pool";
++		reusable;
++		size = <0x0 0x08000000>;
++		alignment = <0x0 0x00400000>;
++	};
 +};
++
++&pio {
++	cam2_pins: cam2-pins {
++		pins-mclk {
++			pinmux = <(MTK_PIN_NO(51) | 1)>;
++			drive-strength = <4>;
++		};
++		pins-rst {
++			pinmux = <(MTK_PIN_NO(56) | 0)>;
++			output-low;
++		};
++	};
++};
++
++&i2c8 {
++	ov8856: camera@36 {
++		compatible = "ovti,ov8856";
++		reg = <0x36>;
++		clocks = <&topckgen CLK_TOP_CAMTG2>;
++		clock-names = "xvclk";
++		assigned-clocks = <&topckgen CLK_TOP_CAMTG2_SEL>;
++		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
++		dovdd-supply = <&mt6359_vcamio_ldo_reg>;
++		reset-gpios = <&pio 56 GPIO_ACTIVE_LOW>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&cam2_pins>;
++		status = "okay";
++
++		port {
++			ov8856_out: endpoint {
++				remote-endpoint = <&camsv3_in_ov8856>;
++				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++				data-lanes = <1 2 3 4>;
++				link-frequencies = /bits/ 64 <360000000 180000000>;
++			};
++		};
++	};
++};
++
++&camsv3 {
++	status = "okay";
++	memory-region = <&cam0_cma>;
++
++	port {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		camsv3_in_ov8856: endpoint@0 {
++			reg = <0>;
++			remote-endpoint = <&ov8856_out>;
++		};
++	};
++};
+
 --- a/arch/arm64/kernel/head.S
 +++ b/arch/arm64/kernel/head.S
 @@ -60,7 +60,7 @@
