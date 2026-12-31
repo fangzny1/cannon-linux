@@ -4906,3 +4906,15 @@ index 759b56b..f1384da 100644
  	{ .compatible = "bosch,bmi260", .data = &bmi260_chip_info },
  	{ .compatible = "bosch,bmi270", .data = &bmi270_chip_info },
  	{ }
+
+--- a/drivers/media/i2c/ov8856.c
++++ b/drivers/media/i2c/ov8856.c
+@@ -348,7 +348,7 @@
+ 		{0x4816, 0x53},
+ 		{0x481b, 0x58},
+ 		{0x481f, 0x27},
+-		{0x4837, 0x0c},
++		{0x4837, 0x0b},
+ 		{0x483c, 0x0f},
+ 		{0x484b, 0x05},
+ 		{0x5000, 0x57},
