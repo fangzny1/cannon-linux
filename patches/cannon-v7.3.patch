@@ -226,7 +226,7 @@
 
 --- a/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
-@@ -0,0 +1,988 @@
+@@ -0,0 +1,1027 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/dts-v1/;
 +
@@ -1213,6 +1213,45 @@
 +			reg = <0>;
 +			remote-endpoint = <&ov8856_out>;
 +		};
++	};
++};
++
++&pio {
++	spi2_pins: spi2-pins {
++		pins {
++			pinmux = <(MTK_PIN_NO(24) | 1)>,
++				 <(MTK_PIN_NO(25) | 1)>,
++				 <(MTK_PIN_NO(26) | 1)>,
++				 <(MTK_PIN_NO(27) | 1)>;
++			drive-strength = <10>;
++		};
++
++		pins-miso {
++			pinmux = <(MTK_PIN_NO(27) | 1)>;
++			input-enable;
++		};
++	};
++};
++
++/*
++ * Bosch BMI220 accelerometer on the AP SPI2 bus (GPIO 24..27, pinmux mode 1).
++ * mount-matrix measured on device: flat screen-up gives raw z = -1 g and
++ * upright portrait gives raw x = -1 g, i.e. x' = -y, y' = -x, z' = -z.
++ */
++&spi2 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&spi2_pins>;
++	status = "okay";
++
++	imu@0 {
++		compatible = "bosch,bmi220";
++		reg = <0>;
++		spi-max-frequency = <1000000>;
++		vdd-supply = <&mt6359_vio18_ldo_reg>;
++		vddio-supply = <&mt6359_vio18_ldo_reg>;
++		mount-matrix = "0", "-1", "0",
++			       "-1", "0", "0",
++			       "0", "0", "-1";
 +	};
 +};
 
@@ -4663,3 +4702,207 @@
  #if KERNEL_VERSION(5, 4, 0) <= LINUX_VERSION_CODE
  u16 wlanSelectQueue(struct net_device *dev,
  		    struct sk_buff *skb,
+diff --git a/drivers/iio/imu/bmi270/bmi270.h b/drivers/iio/imu/bmi270/bmi270.h
+index a6c4204..5f7906b 100644
+--- a/drivers/iio/imu/bmi270/bmi270.h
++++ b/drivers/iio/imu/bmi270/bmi270.h
+@@ -13,6 +13,7 @@ struct bmi270_chip_info {
+ };
+ 
+ extern const struct regmap_config bmi270_regmap_config;
++extern const struct bmi270_chip_info bmi220_chip_info;
+ extern const struct bmi270_chip_info bmi260_chip_info;
+ extern const struct bmi270_chip_info bmi270_chip_info;
+ 
+diff --git a/drivers/iio/imu/bmi270/bmi270_core.c b/drivers/iio/imu/bmi270/bmi270_core.c
+index fbcf6bb..6faafb8 100644
+--- a/drivers/iio/imu/bmi270/bmi270_core.c
++++ b/drivers/iio/imu/bmi270/bmi270_core.c
+@@ -3,6 +3,7 @@
+ #include <linux/bitfield.h>
+ #include <linux/firmware.h>
+ #include <linux/i2c.h>
++#include <linux/minmax.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/regmap.h>
+@@ -22,6 +23,7 @@
+ /* Checked to prevent sending incompatible firmware to BMI160 devices */
+ #define BMI160_CHIP_ID_VAL				0xD1
+ 
++#define BMI220_CHIP_ID_VAL				0x26
+ #define BMI260_CHIP_ID_VAL				0x27
+ #define BMI270_CHIP_ID_VAL				0x24
+ #define BMI270_CHIP_ID_MSK				GENMASK(7, 0)
+@@ -93,6 +95,8 @@
+ #define BMI270_INIT_CTRL_REG				0x59
+ #define BMI270_INIT_CTRL_LOAD_DONE_MSK			BIT(0)
+ 
++#define BMI270_INIT_ADDR_0_REG				0x5b
++#define BMI270_INIT_ADDR_1_REG				0x5c
+ #define BMI270_INIT_DATA_REG				0x5e
+ 
+ #define BMI270_PWR_CONF_REG				0x7c
+@@ -142,6 +146,7 @@
+ #define BMI270_RAW_TO_MICRO(raw, scale) \
+ 	((((raw) % (scale)) * MEGA) / scale)
+ 
++#define BMI220_INIT_DATA_FILE "bmi220-init-data.fw"
+ #define BMI260_INIT_DATA_FILE "bmi260-init-data.fw"
+ #define BMI270_INIT_DATA_FILE "bmi270-init-data.fw"
+ 
+@@ -155,6 +160,7 @@ struct bmi270_data {
+ 	struct device *dev;
+ 	struct regmap *regmap;
+ 	const struct bmi270_chip_info *chip_info;
++	struct iio_mount_matrix orientation;
+ 	enum bmi270_irq_pin irq_pin;
+ 	struct iio_trigger *trig;
+ 	 /* Protect device's private data from concurrent access */
+@@ -196,6 +202,13 @@ static const unsigned long bmi270_avail_scan_masks[] = {
+ 	0
+ };
+ 
++const struct bmi270_chip_info bmi220_chip_info = {
++	.name = "bmi220",
++	.chip_id = BMI220_CHIP_ID_VAL,
++	.fw_name = BMI220_INIT_DATA_FILE,
++};
++EXPORT_SYMBOL_NS_GPL(bmi220_chip_info, "IIO_BMI270");
++
+ const struct bmi270_chip_info bmi260_chip_info = {
+ 	.name = "bmi260",
+ 	.chip_id = BMI260_CHIP_ID_VAL,
+@@ -1263,6 +1276,20 @@ static const struct iio_info bmi270_info = {
+ 	.event_attrs = &bmi270_event_attribute_group,
+ };
+ 
++static const struct iio_mount_matrix *
++bmi270_get_mount_matrix(const struct iio_dev *indio_dev,
++			const struct iio_chan_spec *chan)
++{
++	struct bmi270_data *data = iio_priv(indio_dev);
++
++	return &data->orientation;
++}
++
++static const struct iio_chan_spec_ext_info bmi270_ext_info[] = {
++	IIO_MOUNT_MATRIX(IIO_SHARED_BY_ALL, bmi270_get_mount_matrix),
++	{ }
++};
++
+ #define BMI270_ACCEL_CHANNEL(_axis) {				\
+ 	.type = IIO_ACCEL,					\
+ 	.modified = 1,						\
+@@ -1273,6 +1300,7 @@ static const struct iio_info bmi270_info = {
+ 	.info_mask_shared_by_type_available =			\
+ 		BIT(IIO_CHAN_INFO_SCALE) |			\
+ 		BIT(IIO_CHAN_INFO_SAMP_FREQ),			\
++	.ext_info = bmi270_ext_info,				\
+ 	.scan_index = BMI270_SCAN_ACCEL_##_axis,		\
+ 	.scan_type = {						\
+ 		.sign = 's',					\
+@@ -1475,7 +1503,9 @@ static int bmi270_validate_chip_id(struct bmi270_data *data)
+ 	if (chip_id != data->chip_info->chip_id)
+ 		dev_info(dev, "Unexpected chip id 0x%x", chip_id);
+ 
+-	if (chip_id == bmi260_chip_info.chip_id)
++	if (chip_id == bmi220_chip_info.chip_id)
++		data->chip_info = &bmi220_chip_info;
++	else if (chip_id == bmi260_chip_info.chip_id)
+ 		data->chip_info = &bmi260_chip_info;
+ 	else if (chip_id == bmi270_chip_info.chip_id)
+ 		data->chip_info = &bmi270_chip_info;
+@@ -1487,6 +1517,7 @@ static int bmi270_write_calibration_data(struct bmi270_data *data)
+ {
+ 	int ret;
+ 	int status = 0;
++	size_t off;
+ 	const struct firmware *init_data;
+ 	struct device *dev = data->dev;
+ 	struct regmap *regmap = data->regmap;
+@@ -1514,8 +1545,24 @@ static int bmi270_write_calibration_data(struct bmi270_data *data)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Failed to load init data file");
+ 
+-	ret = regmap_bulk_write(regmap, BMI270_INIT_DATA_REG,
+-				init_data->data, init_data->size);
++	/*
++	 * Upload the config blob in small bursts, programming the 16-bit
++	 * word offset before each burst.  BMI2xx devices address their init
++	 * data in 16-bit words, so the register value is the byte offset / 2.
++	 */
++	for (off = 0; off < init_data->size; off += 32) {
++		u8 addr[2] = { (off / 2) & 0x0f, ((off / 2) >> 4) & 0xff };
++		size_t len = min_t(size_t, 32, init_data->size - off);
++
++		ret = regmap_bulk_write(regmap, BMI270_INIT_ADDR_0_REG, addr,
++					sizeof(addr));
++		if (ret)
++			break;
++		ret = regmap_bulk_write(regmap, BMI270_INIT_DATA_REG,
++					init_data->data + off, len);
++		if (ret)
++			break;
++	}
+ 	release_firmware(init_data);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Failed to write init data");
+@@ -1536,7 +1583,8 @@ static int bmi270_write_calibration_data(struct bmi270_data *data)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Failed to read internal status");
+ 
+-	if (status != BMI270_INTERNAL_STATUS_MSG_INIT_OK)
++	if ((status & BMI270_INTERNAL_STATUS_MSG_MSK) !=
++	    BMI270_INTERNAL_STATUS_MSG_INIT_OK)
+ 		return dev_err_probe(dev, -ENODEV, "Device failed to initialize");
+ 
+ 	return 0;
+@@ -1614,6 +1662,10 @@ int bmi270_core_probe(struct device *dev, struct regmap *regmap,
+ 	data->irq_pin = BMI270_IRQ_DISABLED;
+ 	mutex_init(&data->mutex);
+ 
++	ret = iio_read_mount_matrix(dev, &data->orientation);
++	if (ret)
++		return ret;
++
+ 	ret = bmi270_chip_init(data);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/iio/imu/bmi270/bmi270_spi.c b/drivers/iio/imu/bmi270/bmi270_spi.c
+index 759b56b..f1384da 100644
+--- a/drivers/iio/imu/bmi270/bmi270_spi.c
++++ b/drivers/iio/imu/bmi270/bmi270_spi.c
+@@ -50,6 +50,7 @@ static int bmi270_spi_probe(struct spi_device *spi)
+ 	struct regmap *regmap;
+ 	struct device *dev = &spi->dev;
+ 	const struct bmi270_chip_info *chip_info;
++	unsigned int dummy;
+ 
+ 	chip_info = spi_get_device_match_data(spi);
+ 	if (!chip_info)
+@@ -61,16 +62,24 @@ static int bmi270_spi_probe(struct spi_device *spi)
+ 		return dev_err_probe(dev, PTR_ERR(regmap),
+ 				     "Failed to init spi regmap\n");
+ 
++	/*
++	 * BMI220 powers up in I2C mode and only switches to SPI after a
++	 * rising edge on CSB, so issue one dummy read before probing.
++	 */
++	regmap_read(regmap, 0x00, &dummy);
++
+ 	return bmi270_core_probe(dev, regmap, chip_info);
+ }
+ 
+ static const struct spi_device_id bmi270_spi_id[] = {
++	{ .name = "bmi220", .driver_data = (kernel_ulong_t)&bmi220_chip_info },
+ 	{ .name = "bmi260", .driver_data = (kernel_ulong_t)&bmi260_chip_info },
+ 	{ .name = "bmi270", .driver_data = (kernel_ulong_t)&bmi270_chip_info },
+ 	{ }
+ };
+ 
+ static const struct of_device_id bmi270_of_match[] = {
++	{ .compatible = "bosch,bmi220", .data = &bmi220_chip_info },
+ 	{ .compatible = "bosch,bmi260", .data = &bmi260_chip_info },
+ 	{ .compatible = "bosch,bmi270", .data = &bmi270_chip_info },
+ 	{ }
