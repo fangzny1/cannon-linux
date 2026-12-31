@@ -3507,7 +3507,16 @@
  		v_ocv_uv = volt_uv - (int)(((s64)cur_ua * 135) / 1000);
  		val->intval = clamp(v_ocv_uv, 2800000, 4400000);
  		return 0;
-@@ -1110,6 +1585,27 @@
+@@ -1091,6 +1566,8 @@
+ 	.enable_mask = MT6360_OPA_MODE_MASK,
+ };
+ 
++static void mt6360_bc11_set(struct mt6360_chg_info *mci, bool on);
++
+ static irqreturn_t mt6360_pmu_attach_i_handler(int irq, void *data)
+ {
+ 	struct mt6360_chg_info *mci = data;
+@@ -1110,6 +1587,27 @@
  		goto out;
  	usb_status &= MT6360_USB_STATUS_MASK;
  	usb_status >>= MT6360_USB_STATUS_SHFT;
@@ -3535,7 +3544,7 @@
  	switch (usb_status) {
  	case MT6360_CHG_TYPE_NOVBUS:
  		dev_dbg(mci->dev, "Received attach interrupt, no vbus\n");
-@@ -1146,9 +1642,135 @@
+@@ -1146,9 +1644,135 @@
  		if (mci->psy_bat)
  			power_supply_changed(mci->psy_bat);
  	}
@@ -3671,7 +3680,7 @@
  }
  
  static void mt6360_handle_chrdet_ext_evt(struct mt6360_chg_info *mci)
-@@ -1167,19 +1789,38 @@
+@@ -1167,19 +1791,38 @@
  	mci->pwr_rdy = pwr_rdy;
  	dev_dbg(mci->dev, "Received vbus interrupt, pwr_rdy = %d\n", pwr_rdy);
  	if (!pwr_rdy) {
@@ -3712,7 +3721,7 @@
  	/*
  	 * VBUS is present but BC1.2 has not run yet, so assume the most
  	 * restrictive source: charging starts at the SDP limit instead of
-@@ -1235,6 +1876,7 @@
+@@ -1235,6 +1878,7 @@
  	} irq_descs[] = {
  		{ "attach_i", mt6360_pmu_attach_i_handler },
  		{ "chrdet_ext_evt", mt6360_pmu_chrdet_ext_evt_handler },
@@ -3720,7 +3729,7 @@
  		{ "chg_termi", mt6360_pmu_chg_state_handler },
  		{ "chg_rechgi", mt6360_pmu_chg_state_handler },
  		{ "chg_ieoci", mt6360_pmu_chg_state_handler }
-@@ -1367,6 +2009,11 @@
+@@ -1367,6 +2011,11 @@
  	mci->ui_soc = -1;
  	mutex_init(&mci->chgdet_lock);
  	mutex_init(&mci->soc_lock);
@@ -3732,7 +3741,7 @@
  	platform_set_drvdata(pdev, mci);
  	ret = devm_work_autocancel(&pdev->dev, &mci->chrdet_work, mt6360_chrdet_work);
  	if (ret)
-@@ -1425,6 +2072,27 @@
+@@ -1425,6 +2074,27 @@
  		mci->chan_temp = NULL;
  	}
  
@@ -3760,7 +3769,7 @@
  	ret = mt6360_chg_init_setting(mci);
  	if (ret)
  		return dev_err_probe(&pdev->dev, ret, "Failed to initial setting\n");
-@@ -1470,7 +2138,23 @@
+@@ -1470,7 +2140,23 @@
  	if (IS_ERR(mci->otg_rdev))
  		return PTR_ERR(mci->otg_rdev);
  
