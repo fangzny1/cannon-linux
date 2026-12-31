@@ -3081,7 +3081,25 @@
  		v_ocv_uv = volt_uv - (int)(((s64)cur_ua * 135) / 1000);
  		val->intval = clamp(v_ocv_uv, 2800000, 4400000);
  		return 0;
-@@ -1173,13 +1314,21 @@
+@@ -1110,6 +1251,17 @@
+ 		goto out;
+ 	usb_status &= MT6360_USB_STATUS_MASK;
+ 	usb_status >>= MT6360_USB_STATUS_SHFT;
++	/*
++	 * A live Type-C/PD contract from the TCPM supplier overrides BC1.2
++	 * charger-type detection: keep reporting PD instead of letting the
++	 * BC1.2 completion (often SDP/DCP) overwrite the displayed type.
++	 */
++	if (mci->aicr_pd || mci->pd_volt) {
++		dev_info(mci->dev,
++			 "PD/Type-C contract active, ignoring BC1.2 type %u\n",
++			 usb_status);
++		goto out;
++	}
+ 	switch (usb_status) {
+ 	case MT6360_CHG_TYPE_NOVBUS:
+ 		dev_dbg(mci->dev, "Received attach interrupt, no vbus\n");
+@@ -1173,13 +1325,21 @@
  		if (mci->psy_bat)
  			power_supply_changed(mci->psy_bat);
  	}
@@ -3105,7 +3123,7 @@
  	/*
  	 * VBUS is present but BC1.2 has not run yet, so assume the most
  	 * restrictive source: charging starts at the SDP limit instead of
-@@ -1425,6 +1574,10 @@
+@@ -1425,6 +1585,10 @@
  		mci->chan_temp = NULL;
  	}
  
@@ -3116,7 +3134,7 @@
  	ret = mt6360_chg_init_setting(mci);
  	if (ret)
  		return dev_err_probe(&pdev->dev, ret, "Failed to initial setting\n");
-@@ -1470,6 +1623,15 @@
+@@ -1470,6 +1634,15 @@
  	if (IS_ERR(mci->otg_rdev))
  		return PTR_ERR(mci->otg_rdev);
  
