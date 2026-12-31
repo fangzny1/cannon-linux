@@ -2939,16 +2939,17 @@
  	default:
  		return "unknown";
  	}
-@@ -532,6 +591,8 @@
+@@ -530,6 +589,9 @@
+ 
+ static u32 mt6360_charger_aicr_for_type(struct mt6360_chg_info *mci)
  {
- 	if (mci->aicr_pd)
- 		return mci->aicr_pd;
++	/* QC 9V wins over the Type-C default-current estimate */
 +	if (mci->aicr_qc)
 +		return mci->aicr_qc;
+ 	if (mci->aicr_pd)
+ 		return mci->aicr_pd;
  
- 	switch (mci->psy_usb_type) {
- 	case POWER_SUPPLY_USB_TYPE_CDP:
-@@ -555,6 +616,7 @@
+@@ -555,6 +617,7 @@
  		/* No VBUS: keep the charge path in force-sleep and reset PD state. */
  		mci->aicr_pd = 0;
  		mci->pd_volt = 0;
@@ -2956,7 +2957,7 @@
  		mci->mivr = 4400000;
  		val.intval = 0;
  		ret = mt6360_charger_set_online(mci, &val);
-@@ -759,7 +821,23 @@
+@@ -759,7 +822,26 @@
  	union power_supply_propval val = { };
  	u32 pd_cur = 0;
  	u32 pd_volt = 0;
@@ -2972,6 +2973,9 @@
 +	ret = mt6360_get_chrdet_ext_stat(mci, &attached);
 +	if (ret || !attached)
 +		return;
++	/* Let the QC state machine own limits while a QC 9V contract is active. */
++	if (mci->qc_active)
++		return;
 +	ret = power_supply_get_property_from_supplier(psy,
 +						      POWER_SUPPLY_PROP_ONLINE,
 +						      &val);
@@ -2980,7 +2984,7 @@
  
  	/* Query negotiated current and voltage from supplier */
  	ret = power_supply_get_property_from_supplier(psy,
-@@ -783,6 +861,32 @@
+@@ -783,6 +865,32 @@
  			if (!pd_volt && !power_supply_get_property(tcpm_psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val) && val.intval > 0)
  				pd_volt = val.intval;
  			power_supply_put(tcpm_psy);
@@ -3013,7 +3017,7 @@
  		}
  	}
  
-@@ -813,6 +917,292 @@
+@@ -813,6 +921,292 @@
  	}
  }
  
@@ -3306,7 +3310,7 @@
  static const struct power_supply_desc mt6360_charger_desc = {
  	.type			= POWER_SUPPLY_TYPE_USB,
  	.properties		= mt6360_charger_properties,
-@@ -824,6 +1214,7 @@
+@@ -824,6 +1218,7 @@
  	.usb_types		= BIT(POWER_SUPPLY_USB_TYPE_SDP) |
  				  BIT(POWER_SUPPLY_USB_TYPE_CDP) |
  				  BIT(POWER_SUPPLY_USB_TYPE_DCP) |
@@ -3314,7 +3318,7 @@
  				  BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
  };
  
-@@ -867,6 +1258,95 @@
+@@ -867,6 +1262,95 @@
  
  #define BATT_1PCT_UAS (145440000LL)
  
@@ -3410,7 +3414,7 @@
  static int mt6360_battery_get_capacity(struct mt6360_chg_info *mci)
  {
  	union power_supply_propval status_val = { };
-@@ -880,7 +1360,7 @@
+@@ -880,7 +1364,7 @@
  	if (mci->chan_vbat && !iio_read_channel_processed(mci->chan_vbat, &volt_mv))
  		volt_uv = volt_mv * 1000;
  
@@ -3419,7 +3423,7 @@
  
  	if (!mt6360_charger_get_status(mci, &status_val))
  		chg_status = status_val.intval;
-@@ -917,6 +1397,15 @@
+@@ -917,6 +1401,15 @@
  	if (elapsed_ms > 0) {
  		mci->coulomb_charge_uas += (s64)cur_ua * elapsed_ms / 1000;
  		mci->last_coulomb_sample = now;
@@ -3435,7 +3439,7 @@
  	}
  
  	/* Rate limit and monotonicity filter (MediaTek GM3.0 style) */
-@@ -935,7 +1424,7 @@
+@@ -935,7 +1428,7 @@
  		 * Pacing: increment at most 1% every 20s or on 1% Coulomb accumulation.
  		 */
  		if (mci->ui_soc < 100 && target_soc > mci->ui_soc) {
@@ -3444,7 +3448,7 @@
  				mci->ui_soc++;
  				mci->last_soc_update = now;
  				mci->coulomb_charge_uas = 0;
-@@ -948,7 +1437,7 @@
+@@ -948,7 +1441,7 @@
  		 * Pacing: decrement at most 1% every 30s or on 1% Coulomb discharge.
  		 */
  		if (mci->ui_soc > 0 && target_soc < mci->ui_soc) {
@@ -3453,7 +3457,7 @@
  				mci->ui_soc--;
  				mci->last_soc_update = now;
  				mci->coulomb_charge_uas = 0;
-@@ -982,10 +1471,10 @@
+@@ -982,10 +1475,10 @@
  		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
  		return 0;
  	case POWER_SUPPLY_PROP_MODEL_NAME:
@@ -3466,7 +3470,7 @@
  		return 0;
  	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
  		if (mci->chan_vbat) {
-@@ -997,7 +1486,7 @@
+@@ -997,7 +1490,7 @@
  		}
  		return -ENODATA;
  	case POWER_SUPPLY_PROP_CURRENT_NOW:
@@ -3475,7 +3479,7 @@
  	case POWER_SUPPLY_PROP_CHARGE_FULL:
  		if (mci->bat_info && mci->bat_info->charge_full_design_uah > 0)
  			val->intval = mci->bat_info->charge_full_design_uah;
-@@ -1018,21 +1507,7 @@
+@@ -1018,21 +1511,7 @@
  		return 0;
  	}
  	case POWER_SUPPLY_PROP_TEMP:
@@ -3498,7 +3502,7 @@
  		return 0;
  	case POWER_SUPPLY_PROP_VOLTAGE_OCV: {
  		int cur_ua = 0, v_ocv_uv;
-@@ -1045,7 +1520,7 @@
+@@ -1045,7 +1524,7 @@
  		if (volt_uv <= 0)
  			volt_uv = 4100000;
  
@@ -3507,7 +3511,7 @@
  		v_ocv_uv = volt_uv - (int)(((s64)cur_ua * 135) / 1000);
  		val->intval = clamp(v_ocv_uv, 2800000, 4400000);
  		return 0;
-@@ -1091,6 +1566,8 @@
+@@ -1091,6 +1570,8 @@
  	.enable_mask = MT6360_OPA_MODE_MASK,
  };
  
@@ -3516,7 +3520,7 @@
  static irqreturn_t mt6360_pmu_attach_i_handler(int irq, void *data)
  {
  	struct mt6360_chg_info *mci = data;
-@@ -1110,6 +1587,27 @@
+@@ -1110,6 +1591,27 @@
  		goto out;
  	usb_status &= MT6360_USB_STATUS_MASK;
  	usb_status >>= MT6360_USB_STATUS_SHFT;
@@ -3544,7 +3548,7 @@
  	switch (usb_status) {
  	case MT6360_CHG_TYPE_NOVBUS:
  		dev_dbg(mci->dev, "Received attach interrupt, no vbus\n");
-@@ -1146,9 +1644,135 @@
+@@ -1146,9 +1648,135 @@
  		if (mci->psy_bat)
  			power_supply_changed(mci->psy_bat);
  	}
@@ -3680,7 +3684,7 @@
  }
  
  static void mt6360_handle_chrdet_ext_evt(struct mt6360_chg_info *mci)
-@@ -1167,19 +1791,38 @@
+@@ -1167,19 +1795,38 @@
  	mci->pwr_rdy = pwr_rdy;
  	dev_dbg(mci->dev, "Received vbus interrupt, pwr_rdy = %d\n", pwr_rdy);
  	if (!pwr_rdy) {
@@ -3721,7 +3725,7 @@
  	/*
  	 * VBUS is present but BC1.2 has not run yet, so assume the most
  	 * restrictive source: charging starts at the SDP limit instead of
-@@ -1235,6 +1878,7 @@
+@@ -1235,6 +1882,7 @@
  	} irq_descs[] = {
  		{ "attach_i", mt6360_pmu_attach_i_handler },
  		{ "chrdet_ext_evt", mt6360_pmu_chrdet_ext_evt_handler },
@@ -3729,7 +3733,7 @@
  		{ "chg_termi", mt6360_pmu_chg_state_handler },
  		{ "chg_rechgi", mt6360_pmu_chg_state_handler },
  		{ "chg_ieoci", mt6360_pmu_chg_state_handler }
-@@ -1367,6 +2011,11 @@
+@@ -1367,6 +2015,11 @@
  	mci->ui_soc = -1;
  	mutex_init(&mci->chgdet_lock);
  	mutex_init(&mci->soc_lock);
@@ -3741,7 +3745,7 @@
  	platform_set_drvdata(pdev, mci);
  	ret = devm_work_autocancel(&pdev->dev, &mci->chrdet_work, mt6360_chrdet_work);
  	if (ret)
-@@ -1425,6 +2074,27 @@
+@@ -1425,6 +2078,27 @@
  		mci->chan_temp = NULL;
  	}
  
@@ -3769,7 +3773,7 @@
  	ret = mt6360_chg_init_setting(mci);
  	if (ret)
  		return dev_err_probe(&pdev->dev, ret, "Failed to initial setting\n");
-@@ -1470,7 +2140,23 @@
+@@ -1470,7 +2144,23 @@
  	if (IS_ERR(mci->otg_rdev))
  		return PTR_ERR(mci->otg_rdev);
  
