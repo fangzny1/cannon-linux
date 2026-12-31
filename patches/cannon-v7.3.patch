@@ -226,7 +226,7 @@
 
 --- a/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
-@@ -0,0 +1,955 @@
+@@ -0,0 +1,984 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/dts-v1/;
 +
@@ -237,6 +237,7 @@
 +#include <dt-bindings/leds/common.h>
 +#include <dt-bindings/iio/adc/mediatek,mt6359-auxadc.h>
 +#include <dt-bindings/media/video-interfaces.h>
++#include <dt-bindings/usb/pd.h>
 +#include "mt6853.dtsi"
 +#include "mt6359.dtsi"
 +#include "mt6853-cannon-memory.dtsi"
@@ -468,6 +469,15 @@
 +			bias-pull-up;
 +		};
 +	};
++
++	mt6360_pd_irq_pins: mt6360-pd-irq-pins {
++		pins {
++			pinmux = <(MTK_PIN_NO(9) | 0)>;
++			input-enable;
++			input-schmitt-enable;
++			bias-pull-up;
++		};
++	};
 +};
 +
 +&spi4 {
@@ -632,7 +642,7 @@
 +		charger: charger {
 +			compatible = "mediatek,mt6360-chg";
 +			richtek,vinovp-microvolt = <14500000>;
-+			richtek,charge-current-microamp = <2000000>;
++			richtek,charge-current-microamp = <3000000>;
 +			richtek,sdp-input-current-microamp = <500000>;
 +			richtek,cdp-input-current-microamp = <1500000>;
 +			richtek,dcp-input-current-microamp = <1500000>;
@@ -640,6 +650,7 @@
 +			richtek,eoc-current-microamp = <200000>;
 +			richtek,precharge-current-microamp = <200000>;
 +			monitored-battery = <&battery>;
++			power-supplies = <&mt6360_tcpc>;
 +			io-channels = <&mt6360_adc 4>,
 +				      <&mt6360_adc 6>,
 +				      <&pmic_adc MT6359_AUXADC_BAT_TEMP>,
@@ -650,6 +661,24 @@
 +				regulator-name = "usb-otg-vbus";
 +				regulator-min-microvolt = <5000000>;
 +				regulator-max-microvolt = <5000000>;
++			};
++		};
++
++		mt6360_tcpc: tcpc {
++			compatible = "mediatek,mt6360-tcpc";
++			pinctrl-names = "default";
++			pinctrl-0 = <&mt6360_pd_irq_pins>;
++			interrupts-extended = <&pio 9 IRQ_TYPE_LEVEL_LOW>;
++			interrupt-names = "PD_IRQB";
++
++			connector {
++				compatible = "usb-c-connector";
++				label = "USB-C";
++				power-role = "sink";
++				data-role = "device";
++				sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)
++					     PDO_FIXED(9000, 2000, PDO_FIXED_USB_COMM)>;
++				op-sink-microwatt = <18000000>;
 +			};
 +		};
 +
@@ -2738,7 +2767,25 @@
 
 --- a/drivers/power/supply/mt6360_charger.c
 +++ b/drivers/power/supply/mt6360_charger.c
-@@ -147,6 +147,7 @@
+@@ -19,6 +19,17 @@
+ #include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/driver.h>
++
++/*
++ * Hardware BC1.2 charger-type detection (USBCHGEN) tells a DCP wall charger
++ * apart from an SDP PC port, but it drives D+/D- and has been reported to
++ * disturb the USB gadget serial console on this board.  Keep a runtime
++ * switch so it can be disabled without reflashing the kernel:
++ *   /sys/module/mt6360_charger/parameters/bc12_enable
++ */
++static bool bc12_enable = true;
++module_param(bc12_enable, bool, 0644);
++MODULE_PARM_DESC(bc12_enable, "Run MT6360 hardware BC1.2 detection on VBUS attach");
+ 
+ #define MT6360_PMU_CORE_CTRL2	0x306
+ #define MT6360_PMU_CHG_CTRL1	0x311
+@@ -147,6 +158,7 @@
  	struct iio_channel *chan_vbat;
  	struct iio_channel *chan_ibat;
  	struct iio_channel *chan_temp;
@@ -2746,7 +2793,82 @@
  	struct regulator_dev *otg_rdev;
  	struct mutex chgdet_lock;
  	u32 vinovp;
-@@ -867,6 +868,95 @@
+@@ -523,6 +535,8 @@
+ 		return "CDP";
+ 	case POWER_SUPPLY_USB_TYPE_DCP:
+ 		return "DCP";
++	case POWER_SUPPLY_USB_TYPE_PD:
++		return "PD";
+ 	default:
+ 		return "unknown";
+ 	}
+@@ -759,7 +773,23 @@
+ 	union power_supply_propval val = { };
+ 	u32 pd_cur = 0;
+ 	u32 pd_volt = 0;
+-	int ret;
++	bool attached;
++	int ret;
++
++	/*
++	 * Only follow the Type-C/PD supplier while VBUS is really present and
++	 * the supplier reports a live contract.  Detach is owned by the chrdet
++	 * work; acting on a stale supplier state would re-enable the charge
++	 * path with no input and race the detach policy.
++	 */
++	ret = mt6360_get_chrdet_ext_stat(mci, &attached);
++	if (ret || !attached)
++		return;
++	ret = power_supply_get_property_from_supplier(psy,
++						      POWER_SUPPLY_PROP_ONLINE,
++						      &val);
++	if (ret || !val.intval)
++		return;
+ 
+ 	/* Query negotiated current and voltage from supplier */
+ 	ret = power_supply_get_property_from_supplier(psy,
+@@ -783,6 +813,32 @@
+ 			if (!pd_volt && !power_supply_get_property(tcpm_psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val) && val.intval > 0)
+ 				pd_volt = val.intval;
+ 			power_supply_put(tcpm_psy);
++		}
++	}
++
++	/*
++	 * Type-C default USB current (Rp 56k) or no contract yet: keep the
++	 * BC1.2/USB policy in place instead of downgrading to 500 mA.
++	 */
++	if (!pd_cur && pd_volt < 8000000)
++		return;
++
++	/* Report a PD-capable source to userspace once a PD contract exists. */
++	ret = power_supply_get_property_from_supplier(psy,
++						      POWER_SUPPLY_PROP_USB_TYPE, &val);
++	if (!ret) {
++		switch (val.intval) {
++		case POWER_SUPPLY_USB_TYPE_PD:
++		case POWER_SUPPLY_USB_TYPE_PD_PPS:
++		case POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS:
++		case POWER_SUPPLY_USB_TYPE_PD_SPR_AVS:
++			if (mci->psy_usb_type != POWER_SUPPLY_USB_TYPE_PD) {
++				mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_PD;
++				power_supply_changed(psy);
++			}
++			break;
++		default:
++			break;
+ 		}
+ 	}
+ 
+@@ -824,6 +880,7 @@
+ 	.usb_types		= BIT(POWER_SUPPLY_USB_TYPE_SDP) |
+ 				  BIT(POWER_SUPPLY_USB_TYPE_CDP) |
+ 				  BIT(POWER_SUPPLY_USB_TYPE_DCP) |
++				  BIT(POWER_SUPPLY_USB_TYPE_PD) |
+ 				  BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
+ };
+ 
+@@ -867,6 +924,95 @@
  
  #define BATT_1PCT_UAS (145440000LL)
  
@@ -2842,7 +2964,7 @@
  static int mt6360_battery_get_capacity(struct mt6360_chg_info *mci)
  {
  	union power_supply_propval status_val = { };
-@@ -880,7 +970,7 @@
+@@ -880,7 +1026,7 @@
  	if (mci->chan_vbat && !iio_read_channel_processed(mci->chan_vbat, &volt_mv))
  		volt_uv = volt_mv * 1000;
  
@@ -2851,10 +2973,12 @@
  
  	if (!mt6360_charger_get_status(mci, &status_val))
  		chg_status = status_val.intval;
-@@ -919,6 +1009,15 @@
+@@ -917,6 +1063,15 @@
+ 	if (elapsed_ms > 0) {
+ 		mci->coulomb_charge_uas += (s64)cur_ua * elapsed_ms / 1000;
  		mci->last_coulomb_sample = now;
- 	}
- 
++	}
++
 +	if (abs(target_soc - mci->ui_soc) > 5 && elapsed_ms >= 3000) {
 +		mci->ui_soc += (target_soc > mci->ui_soc) ? 1 : -1;
 +		mci->last_soc_update = now;
@@ -2862,12 +2986,10 @@
 +		ret = mci->ui_soc;
 +		mutex_unlock(&mci->soc_lock);
 +		return ret;
-+	}
-+
- 	/* Rate limit and monotonicity filter (MediaTek GM3.0 style) */
- 	elapsed_ms = ktime_to_ms(ktime_sub(now, mci->last_soc_update));
+ 	}
  
-@@ -935,7 +1034,7 @@
+ 	/* Rate limit and monotonicity filter (MediaTek GM3.0 style) */
+@@ -935,7 +1090,7 @@
  		 * Pacing: increment at most 1% every 20s or on 1% Coulomb accumulation.
  		 */
  		if (mci->ui_soc < 100 && target_soc > mci->ui_soc) {
@@ -2876,7 +2998,7 @@
  				mci->ui_soc++;
  				mci->last_soc_update = now;
  				mci->coulomb_charge_uas = 0;
-@@ -948,7 +1047,7 @@
+@@ -948,7 +1103,7 @@
  		 * Pacing: decrement at most 1% every 30s or on 1% Coulomb discharge.
  		 */
  		if (mci->ui_soc > 0 && target_soc < mci->ui_soc) {
@@ -2885,7 +3007,7 @@
  				mci->ui_soc--;
  				mci->last_soc_update = now;
  				mci->coulomb_charge_uas = 0;
-@@ -982,10 +1081,10 @@
+@@ -982,10 +1137,10 @@
  		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
  		return 0;
  	case POWER_SUPPLY_PROP_MODEL_NAME:
@@ -2898,7 +3020,7 @@
  		return 0;
  	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
  		if (mci->chan_vbat) {
-@@ -997,7 +1096,7 @@
+@@ -997,7 +1152,7 @@
  		}
  		return -ENODATA;
  	case POWER_SUPPLY_PROP_CURRENT_NOW:
@@ -2907,7 +3029,7 @@
  	case POWER_SUPPLY_PROP_CHARGE_FULL:
  		if (mci->bat_info && mci->bat_info->charge_full_design_uah > 0)
  			val->intval = mci->bat_info->charge_full_design_uah;
-@@ -1018,21 +1117,7 @@
+@@ -1018,21 +1173,7 @@
  		return 0;
  	}
  	case POWER_SUPPLY_PROP_TEMP:
@@ -2930,7 +3052,7 @@
  		return 0;
  	case POWER_SUPPLY_PROP_VOLTAGE_OCV: {
  		int cur_ua = 0, v_ocv_uv;
-@@ -1045,7 +1130,7 @@
+@@ -1045,7 +1186,7 @@
  		if (volt_uv <= 0)
  			volt_uv = 4100000;
  
@@ -2939,28 +3061,31 @@
  		v_ocv_uv = volt_uv - (int)(((s64)cur_ua * 135) / 1000);
  		val->intval = clamp(v_ocv_uv, 2800000, 4400000);
  		return 0;
-@@ -1173,13 +1258,17 @@
+@@ -1173,13 +1314,21 @@
  		if (mci->psy_bat)
  			power_supply_changed(mci->psy_bat);
  	}
 +	/*
-+	 * Never run hardware BC1.2 (USBCHGEN) here: it drives/toggles USB D+/D-
-+	 * and breaks our USB gadget serial console (COM47). Keep AICR software
-+	 * input current limit selected via IINLMTSEL=AICR instead.
++	 * Run hardware BC1.2 detection so a DCP/CDP wall charger is not left
++	 * at the 500 mA SDP limit.  It drives D+/D- and can disturb the USB
++	 * gadget serial console on this board, so it stays behind the
++	 * mt6360_charger.bc12_enable parameter (write 0 to
++	 * /sys/module/mt6360_charger/parameters/bc12_enable to turn it off).
 +	 */
  	ret = regmap_update_bits(mci->regmap,
  				 MT6360_PMU_DEVICE_TYPE,
--				 MT6360_USBCHGEN_MASK,
+ 				 MT6360_USBCHGEN_MASK,
 -				 pwr_rdy ? MT6360_USBCHGEN_MASK : 0);
-+				 MT6360_USBCHGEN_MASK, 0);
++				 (pwr_rdy && bc12_enable) ?
++					 MT6360_USBCHGEN_MASK : 0);
  	if (ret < 0)
  		goto out;
 -	mci->bc12_en = pwr_rdy;
-+	mci->bc12_en = false; /* BC1.2 disabled to protect USB gadget serial */
++	mci->bc12_en = pwr_rdy && bc12_enable;
  	/*
  	 * VBUS is present but BC1.2 has not run yet, so assume the most
  	 * restrictive source: charging starts at the SDP limit instead of
-@@ -1425,6 +1514,10 @@
+@@ -1425,6 +1574,10 @@
  		mci->chan_temp = NULL;
  	}
  
