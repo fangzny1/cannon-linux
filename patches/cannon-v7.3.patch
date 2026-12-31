@@ -2924,7 +2924,7 @@
  		}
  	}
  
-@@ -813,6 +892,282 @@
+@@ -813,6 +892,292 @@
  	}
  }
  
@@ -3144,12 +3144,20 @@
 +	mci->hvdcp_last_dev = dev & 0xff;
 +
 +	if (dev & MT6360_HVDCP_DET_MASK) {
-+		dev_info(mci->dev, "hvdcp: HVDCP detected, write DPDM_CTRL 0x1f=0x15\n");
++		/*
++		 * MT6360 DPDM_CTRL[4:0]: 0x15 = force 5V, 0x18 = request 9V
++		 * (OPPO mtk_charger.c: "before request 9V, need to force 5V first").
++		 */
++		dev_info(mci->dev, "hvdcp: HVDCP detected, request 9V (0x15 -> 0x18)\n");
 +		regmap_update_bits(mci->regmap, MT6360_PMU_DPDM_CTRL, 0x1f, 0x15);
-+		msleep(200);
++		msleep(300);
++		regmap_update_bits(mci->regmap, MT6360_PMU_DPDM_CTRL, 0x1f, 0x18);
++		msleep(300);
++		regmap_read(mci->regmap, MT6360_PMU_DPDM_CTRL, &dpdm);
 +		mt6360_read_vbus_mv(mci, &vbus1);
-+		dev_info(mci->dev, "hvdcp: vbus after DPDM_CTRL=%d mV\n", vbus1);
-+		if (vbus1 > 7000) {
++		dev_info(mci->dev, "hvdcp: vbus after DPDM_CTRL 0x18=%d mV (DPDM=0x%02x)\n",
++			 vbus1, dpdm & 0xff);
++		if (vbus1 > 7500) {
 +			v.intval = 8000000;
 +			mt6360_charger_set_mivr(mci, &v);
 +			v.intval = 2000000;
@@ -3163,7 +3171,9 @@
 +		} else {
 +			mci->hvdcp_active = false;
 +			dev_info(mci->dev, "hvdcp: detected but VBUS stayed %d mV\n",
-+				 vbus0);
++				 vbus1);
++			/* back to 5V */
++			regmap_update_bits(mci->regmap, MT6360_PMU_DPDM_CTRL, 0x1f, 0x15);
 +		}
 +	} else {
 +		mci->hvdcp_active = false;
@@ -3207,7 +3217,7 @@
  static const struct power_supply_desc mt6360_charger_desc = {
  	.type			= POWER_SUPPLY_TYPE_USB,
  	.properties		= mt6360_charger_properties,
-@@ -824,6 +1179,7 @@
+@@ -824,6 +1189,7 @@
  	.usb_types		= BIT(POWER_SUPPLY_USB_TYPE_SDP) |
  				  BIT(POWER_SUPPLY_USB_TYPE_CDP) |
  				  BIT(POWER_SUPPLY_USB_TYPE_DCP) |
@@ -3215,7 +3225,7 @@
  				  BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
  };
  
-@@ -867,6 +1223,95 @@
+@@ -867,6 +1233,95 @@
  
  #define BATT_1PCT_UAS (145440000LL)
  
@@ -3311,7 +3321,7 @@
  static int mt6360_battery_get_capacity(struct mt6360_chg_info *mci)
  {
  	union power_supply_propval status_val = { };
-@@ -880,7 +1325,7 @@
+@@ -880,7 +1335,7 @@
  	if (mci->chan_vbat && !iio_read_channel_processed(mci->chan_vbat, &volt_mv))
  		volt_uv = volt_mv * 1000;
  
@@ -3320,7 +3330,7 @@
  
  	if (!mt6360_charger_get_status(mci, &status_val))
  		chg_status = status_val.intval;
-@@ -917,6 +1362,15 @@
+@@ -917,6 +1372,15 @@
  	if (elapsed_ms > 0) {
  		mci->coulomb_charge_uas += (s64)cur_ua * elapsed_ms / 1000;
  		mci->last_coulomb_sample = now;
@@ -3336,7 +3346,7 @@
  	}
  
  	/* Rate limit and monotonicity filter (MediaTek GM3.0 style) */
-@@ -935,7 +1389,7 @@
+@@ -935,7 +1399,7 @@
  		 * Pacing: increment at most 1% every 20s or on 1% Coulomb accumulation.
  		 */
  		if (mci->ui_soc < 100 && target_soc > mci->ui_soc) {
@@ -3345,7 +3355,7 @@
  				mci->ui_soc++;
  				mci->last_soc_update = now;
  				mci->coulomb_charge_uas = 0;
-@@ -948,7 +1402,7 @@
+@@ -948,7 +1412,7 @@
  		 * Pacing: decrement at most 1% every 30s or on 1% Coulomb discharge.
  		 */
  		if (mci->ui_soc > 0 && target_soc < mci->ui_soc) {
@@ -3354,7 +3364,7 @@
  				mci->ui_soc--;
  				mci->last_soc_update = now;
  				mci->coulomb_charge_uas = 0;
-@@ -982,10 +1436,10 @@
+@@ -982,10 +1446,10 @@
  		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
  		return 0;
  	case POWER_SUPPLY_PROP_MODEL_NAME:
@@ -3367,7 +3377,7 @@
  		return 0;
  	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
  		if (mci->chan_vbat) {
-@@ -997,7 +1451,7 @@
+@@ -997,7 +1461,7 @@
  		}
  		return -ENODATA;
  	case POWER_SUPPLY_PROP_CURRENT_NOW:
@@ -3376,7 +3386,7 @@
  	case POWER_SUPPLY_PROP_CHARGE_FULL:
  		if (mci->bat_info && mci->bat_info->charge_full_design_uah > 0)
  			val->intval = mci->bat_info->charge_full_design_uah;
-@@ -1018,21 +1472,7 @@
+@@ -1018,21 +1482,7 @@
  		return 0;
  	}
  	case POWER_SUPPLY_PROP_TEMP:
@@ -3399,7 +3409,7 @@
  		return 0;
  	case POWER_SUPPLY_PROP_VOLTAGE_OCV: {
  		int cur_ua = 0, v_ocv_uv;
-@@ -1045,7 +1485,7 @@
+@@ -1045,7 +1495,7 @@
  		if (volt_uv <= 0)
  			volt_uv = 4100000;
  
@@ -3408,7 +3418,7 @@
  		v_ocv_uv = volt_uv - (int)(((s64)cur_ua * 135) / 1000);
  		val->intval = clamp(v_ocv_uv, 2800000, 4400000);
  		return 0;
-@@ -1110,6 +1550,17 @@
+@@ -1110,6 +1560,17 @@
  		goto out;
  	usb_status &= MT6360_USB_STATUS_MASK;
  	usb_status >>= MT6360_USB_STATUS_SHFT;
@@ -3426,7 +3436,7 @@
  	switch (usb_status) {
  	case MT6360_CHG_TYPE_NOVBUS:
  		dev_dbg(mci->dev, "Received attach interrupt, no vbus\n");
-@@ -1173,13 +1624,21 @@
+@@ -1173,13 +1634,21 @@
  		if (mci->psy_bat)
  			power_supply_changed(mci->psy_bat);
  	}
@@ -3450,7 +3460,7 @@
  	/*
  	 * VBUS is present but BC1.2 has not run yet, so assume the most
  	 * restrictive source: charging starts at the SDP limit instead of
-@@ -1235,6 +1694,7 @@
+@@ -1235,6 +1704,7 @@
  	} irq_descs[] = {
  		{ "attach_i", mt6360_pmu_attach_i_handler },
  		{ "chrdet_ext_evt", mt6360_pmu_chrdet_ext_evt_handler },
@@ -3458,7 +3468,7 @@
  		{ "chg_termi", mt6360_pmu_chg_state_handler },
  		{ "chg_rechgi", mt6360_pmu_chg_state_handler },
  		{ "chg_ieoci", mt6360_pmu_chg_state_handler }
-@@ -1367,6 +1827,10 @@
+@@ -1367,6 +1837,10 @@
  	mci->ui_soc = -1;
  	mutex_init(&mci->chgdet_lock);
  	mutex_init(&mci->soc_lock);
@@ -3469,7 +3479,7 @@
  	platform_set_drvdata(pdev, mci);
  	ret = devm_work_autocancel(&pdev->dev, &mci->chrdet_work, mt6360_chrdet_work);
  	if (ret)
-@@ -1425,6 +1889,18 @@
+@@ -1425,6 +1899,18 @@
  		mci->chan_temp = NULL;
  	}
  
@@ -3488,7 +3498,7 @@
  	ret = mt6360_chg_init_setting(mci);
  	if (ret)
  		return dev_err_probe(&pdev->dev, ret, "Failed to initial setting\n");
-@@ -1470,7 +1946,23 @@
+@@ -1470,7 +1956,23 @@
  	if (IS_ERR(mci->otg_rdev))
  		return PTR_ERR(mci->otg_rdev);
  
