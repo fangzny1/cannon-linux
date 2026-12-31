@@ -35,10 +35,22 @@ if [ "$(date +%Y)" -lt 2026 ]; then
     date -s "2026-12-24 11:30:00" >/dev/null 2>&1 || true
 fi
 
-# Cold-boot touchscreen bind (downloads FT8720M firmware from /lib/firmware if PRAM was empty)
-if [ ! -e /sys/bus/spi/drivers/fts_ts/spi0.0 ] && [ -e /sys/bus/spi/devices/spi0.0 ]; then
-    echo spi0.0 > /sys/bus/spi/drivers/fts_ts/bind 2>/dev/null || true
-fi
+# Cold-boot touchscreen bind (downloads FT8720M firmware from /lib/firmware if PRAM was empty).
+# The touch controller sits on spi@11018000; match by physical address because the
+# spiN.0 bus number shifts when other SPI masters (e.g. spi@11012000 IMU) are enabled.
+for _d in /sys/bus/spi/devices/spi*.0; do
+    case "$(readlink -f "$_d")" in
+        *11018000.spi*)
+            _dev=$(basename "$_d")
+            [ -e "/sys/bus/spi/drivers/fts_ts/$_dev" ] || echo "$_dev" > /sys/bus/spi/drivers/fts_ts/bind 2>/dev/null || true
+            ;;
+    esac
+done
+unset _d _dev
+
+# Bosch BMI220 accelerometer/gyroscope on spi@11012000 (auto-rotate data source)
+[ -f /root/bmi270_core.ko ] && insmod /root/bmi270_core.ko 2>/dev/null || true
+[ -f /root/bmi270_spi.ko ] && insmod /root/bmi270_spi.ko 2>/dev/null || true
 
 # Start udev early so PipeWire/WirePlumber, UPower, and Denial see all devices
 export SYSTEMD_IGNORE_CHROOT=1
