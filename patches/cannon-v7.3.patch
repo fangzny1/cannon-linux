@@ -2765,6 +2765,69 @@
  	prDriverData = (struct mt66xx_hif_driver_data *)
  			mtk_axi_ids[0].driver_data;
 
+--- a/drivers/usb/typec/tcpm/tcpci_mt6360.c
++++ b/drivers/usb/typec/tcpm/tcpci_mt6360.c
+@@ -11,6 +11,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
++#include <linux/workqueue.h>
+ #include <linux/usb/tcpci.h>
+ #include <linux/usb/tcpm.h>
+ 
+@@ -42,6 +43,7 @@
+ 	struct device *dev;
+ 	int irq;
+ 	bool vbus_present;
++	struct delayed_work recheck_work;
+ };
+ 
+ static inline int mt6360_tcpc_read16(struct regmap *regmap,
+@@ -185,6 +187,25 @@
+ 	return ret;
+ }
+ 
++/*
++ * On cold boot with a source already attached, tcpci_init() clears pending
++ * alerts before the TCPM state machine starts listening.  If the CC status
++ * does not change again, no CC_STATUS alert is ever raised and TCPM stays
++ * in SNK_UNATTACHED with an uncharged port.  Kick CC/VBUS re-evaluation
++ * once shortly after probe so an already-connected partner is found.
++ */
++static void mt6360_tcpc_recheck_work(struct work_struct *work)
++{
++	struct mt6360_tcpc_info *mti = container_of(work,
++			struct mt6360_tcpc_info, recheck_work.work);
++
++	if (!mti->tcpci)
++		return;
++	tcpci_irq(mti->tcpci);
++	tcpm_cc_change(mti->tcpci->port);
++	tcpm_vbus_change(mti->tcpci->port);
++}
++
+ static int mt6360_tcpc_probe(struct platform_device *pdev)
+ {
+ 	struct mt6360_tcpc_info *mti;
+@@ -235,6 +256,9 @@
+ 
+ 	tcpci_irq(mti->tcpci);
+ 
++	INIT_DELAYED_WORK(&mti->recheck_work, mt6360_tcpc_recheck_work);
++	schedule_delayed_work(&mti->recheck_work, msecs_to_jiffies(1500));
++
+ 	device_init_wakeup(&pdev->dev, true);
+ 	platform_set_drvdata(pdev, mti);
+ 
+@@ -245,6 +269,7 @@
+ {
+ 	struct mt6360_tcpc_info *mti = platform_get_drvdata(pdev);
+ 
++	cancel_delayed_work_sync(&mti->recheck_work);
+ 	disable_irq(mti->irq);
+ 	tcpci_unregister_port(mti->tcpci);
+ }
+
 --- a/drivers/power/supply/mt6360_charger.c
 +++ b/drivers/power/supply/mt6360_charger.c
 @@ -19,6 +19,17 @@
@@ -3096,6 +3159,22 @@
  	ret = mt6360_chg_init_setting(mci);
  	if (ret)
  		return dev_err_probe(&pdev->dev, ret, "Failed to initial setting\n");
+@@ -1470,6 +1623,15 @@
+ 	if (IS_ERR(mci->otg_rdev))
+ 		return PTR_ERR(mci->otg_rdev);
+ 
++	/*
++	 * The Type-C/PD supplier may have negotiated a contract before this
++	 * driver finished probing (deferred probe on power-supplies), in which
++	 * case its power_supply_changed() notification predates us.  Pull the
++	 * current contract once now; later changes still arrive through
++	 * external_power_changed().
++	 */
++	mt6360_charger_external_power_changed(mci->psy);
++
+ 	schedule_work(&mci->chrdet_work);
+ 
+ 	return 0;
 
 --- a/drivers/soc/mediatek/mt6853-mmsys.h
 +++ b/drivers/soc/mediatek/mt6853-mmsys.h
