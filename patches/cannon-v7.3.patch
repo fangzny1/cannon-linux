@@ -2789,6 +2789,81 @@
  }
  EXPORT_SYMBOL_GPL(tcpci_register_port);
 
+--- a/drivers/mfd/mt6397-core.c
++++ b/drivers/mfd/mt6397-core.c
+@@ -11,6 +11,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
++#include <linux/reboot.h>
+ #include <linux/mfd/core.h>
+ #include <linux/mfd/mt6323/core.h>
+ #include <linux/mfd/mt6328/core.h>
+@@ -42,6 +43,10 @@
+ #define MT6397_RTC_BASE		0xe000
+ #define MT6397_RTC_SIZE		0x3e
+ 
++/* MT6359 PMIC power-hold control: PPCCTL0 bit0 = RG_PWRHOLD */
++#define MT6359_PPCCTL0		0xa08
++#define MT6359_PWRHOLD		0x1
++
+ #define MT6323_PWRC_BASE	0x8000
+ #define MT6323_PWRC_SIZE	0x40
+ 
+@@ -348,6 +353,26 @@
+ 	.cell_size = ARRAY_SIZE(mt6397_devs),
+ 	.irq_init = mt6397_irq_init,
+ };
++
++static int mt6359_pmic_power_off_prepare(struct sys_off_data *data)
++{
++	struct mt6397_chip *pmic = data->cb_data;
++	int ret;
++
++	/*
++	 * The stock firmware leaves RG_PWRHOLD for the OS to clear and PSCI
++	 * SYSTEM_OFF alone does not touch it, so the PMIC would keep its rails
++	 * up (black-screen pseudo off until the ~10 s long-press reset).
++	 * Release the power hold so the PMIC runs a real power-off and the next
++	 * short press of the power key boots the phone.
++	 */
++	ret = regmap_update_bits(pmic->regmap, MT6359_PPCCTL0,
++				 MT6359_PWRHOLD, 0);
++	if (ret)
++		dev_warn(pmic->dev, "Failed to clear MT6359 PWRHOLD: %d\n", ret);
++
++	return NOTIFY_DONE;
++}
+ 
+ static int mt6397_probe(struct platform_device *pdev)
+ {
+@@ -400,9 +425,22 @@
+ 	if (ret) {
+ 		irq_domain_remove(pmic->irq_domain);
+ 		dev_err(&pdev->dev, "failed to add child devices: %d\n", ret);
+-	}
+-
+-	return ret;
++		return ret;
++	}
++
++	if (pmic_core == &mt6359_core) {
++		ret = devm_register_sys_off_handler(&pdev->dev,
++						    SYS_OFF_MODE_POWER_OFF_PREPARE,
++						    SYS_OFF_PRIO_DEFAULT,
++						    mt6359_pmic_power_off_prepare,
++						    pmic);
++		if (ret)
++			dev_warn(&pdev->dev,
++				 "Failed to register MT6359 power-off handler: %d\n",
++				 ret);
++	}
++
++	return 0;
+ }
+ 
+ static const struct of_device_id mt6397_of_match[] = {
+
 --- a/drivers/phy/mediatek/phy-mtk-tphy.c
 +++ b/drivers/phy/mediatek/phy-mtk-tphy.c
 @@ -1469,6 +1469,43 @@
