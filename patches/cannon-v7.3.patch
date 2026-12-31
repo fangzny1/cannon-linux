@@ -226,7 +226,7 @@
 
 --- a/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
-@@ -0,0 +1,985 @@
+@@ -0,0 +1,988 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/dts-v1/;
 +
@@ -238,6 +238,7 @@
 +#include <dt-bindings/iio/adc/mediatek,mt6359-auxadc.h>
 +#include <dt-bindings/media/video-interfaces.h>
 +#include <dt-bindings/usb/pd.h>
++#include <dt-bindings/phy/phy.h>
 +#include "mt6853.dtsi"
 +#include "mt6359.dtsi"
 +#include "mt6853-cannon-memory.dtsi"
@@ -641,6 +642,8 @@
 +
 +		charger: charger {
 +			compatible = "mediatek,mt6360-chg";
++			phys = <&u2port0 PHY_TYPE_USB2>;
++			phy-names = "usb-phy";
 +			richtek,vinovp-microvolt = <14500000>;
 +			richtek,charge-current-microamp = <3000000>;
 +			richtek,sdp-input-current-microamp = <500000>;
@@ -2786,13 +2789,63 @@
  }
  EXPORT_SYMBOL_GPL(tcpci_register_port);
 
+--- a/drivers/phy/mediatek/phy-mtk-tphy.c
++++ b/drivers/phy/mediatek/phy-mtk-tphy.c
+@@ -1469,6 +1469,43 @@
+ 	return 0;
+ }
+ 
++/*
++ * Route the U2 PHY D+/D- lines between the USB controller (on=false) and
++ * the external charger detection / fast-charge engine (on=true).  Mirrors
++ * the vendor Charger_Detect_Init/Release sequence: enable the PHY clocks,
++ * toggle RG_USB20_BC11_SW_EN (USBPHYACR6 bit 23), then gate the clocks.
++ */
++int mtk_tphy_switch_to_bc11(struct phy *phy, bool on)
++{
++	struct mtk_phy_instance *instance;
++	struct u2phy_banks *u2_banks;
++	void __iomem *com;
++	int ret;
++
++	if (!phy)
++		return -EINVAL;
++	instance = phy_get_drvdata(phy);
++	if (!instance || instance->type != PHY_TYPE_USB2)
++		return -EINVAL;
++	u2_banks = &instance->u2_banks;
++	com = u2_banks->com;
++	if (!com)
++		return -ENODEV;
++
++	ret = clk_bulk_prepare_enable(TPHY_CLKS_CNT, instance->clks);
++	if (ret)
++		return ret;
++	udelay(250);
++	if (on)
++		mtk_phy_set_bits(com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
++	else
++		mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
++	udelay(1);
++	clk_bulk_disable_unprepare(TPHY_CLKS_CNT, instance->clks);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mtk_tphy_switch_to_bc11);
++
+ static struct phy *mtk_phy_xlate(struct device *dev,
+ 					const struct of_phandle_args *args)
+ {
+
 --- a/drivers/power/supply/mt6360_charger.c
 +++ b/drivers/power/supply/mt6360_charger.c
-@@ -19,6 +19,18 @@
+@@ -19,6 +19,25 @@
  #include <linux/property.h>
  #include <linux/regmap.h>
  #include <linux/regulator/driver.h>
 +#include <linux/sysfs.h>
++#include <linux/phy/phy.h>
++
++extern int mtk_tphy_switch_to_bc11(struct phy *phy, bool on);
 +
 +/*
 + * Hardware BC1.2 charger-type detection (USBCHGEN) tells a DCP wall charger
@@ -2804,10 +2857,14 @@
 +static bool bc12_enable = true;
 +module_param(bc12_enable, bool, 0644);
 +MODULE_PARM_DESC(bc12_enable, "Run MT6360 hardware BC1.2 detection on VBUS attach");
++
++static int qc_soc_limit = 90;
++module_param(qc_soc_limit, int, 0644);
++MODULE_PARM_DESC(qc_soc_limit, "Stop requesting QC 9V when battery capacity >= this value");
  
  #define MT6360_PMU_CORE_CTRL2	0x306
  #define MT6360_PMU_CHG_CTRL1	0x311
-@@ -32,6 +44,7 @@
+@@ -32,6 +51,7 @@
  #define MT6360_PMU_CHG_CTRL9	0x319
  #define MT6360_PMU_CHG_CTRL10	0x31A
  #define MT6360_PMU_CHG_CTRL13	0x31D
@@ -2815,7 +2872,7 @@
  #define MT6360_PMU_DEVICE_TYPE	0x322
  #define MT6360_PMU_USB_STATUS1	0x327
  #define MT6360_PMU_CHG_STAT	0x34A
-@@ -77,6 +90,15 @@
+@@ -77,6 +97,15 @@
  #define MT6360_APWDTRST_EN_MASK	BIT(7)
  /* MT6360_PMU_CHG_CTRL13 */
  #define MT6360_CHG_WDT_EN_MASK	BIT(7)
@@ -2831,7 +2888,7 @@
  /* MT6360_PMU_DEVICE_TYPE */
  #define MT6360_USBCHGEN_MASK	BIT(7)
  /* MT6360_PMU_USB_STATUS1 */
-@@ -147,6 +169,8 @@
+@@ -147,6 +176,8 @@
  	struct iio_channel *chan_vbat;
  	struct iio_channel *chan_ibat;
  	struct iio_channel *chan_temp;
@@ -2840,7 +2897,7 @@
  	struct regulator_dev *otg_rdev;
  	struct mutex chgdet_lock;
  	u32 vinovp;
-@@ -168,6 +192,17 @@
+@@ -168,6 +199,32 @@
  	s64 coulomb_charge_uas;
  	struct mutex soc_lock;
  	struct work_struct chrdet_work;
@@ -2855,10 +2912,25 @@
 +	bool hvdcp_active;
 +	int hvdcp_last_dev;
 +	int hvdcp_last_vbus_mv;
++	struct phy *usb_phy;
++	struct delayed_work qc_work;
++	int qc_phase;
++	bool qc_supported;
++	bool qc_active;
++	bool tc_dcp;
++	bool bc11_on;
++	u32 aicr_qc;
++};
++
++enum mt6360_qc_phase {
++	MT6360_QC_IDLE = 0,
++	MT6360_QC_DETECT_START,
++	MT6360_QC_DETECT_WAIT,
++	MT6360_QC_MONITOR,
  };
  
  enum mt6360_iinlmtsel {
-@@ -523,6 +558,8 @@
+@@ -523,6 +580,8 @@
  		return "CDP";
  	case POWER_SUPPLY_USB_TYPE_DCP:
  		return "DCP";
@@ -2867,7 +2939,24 @@
  	default:
  		return "unknown";
  	}
-@@ -759,7 +796,23 @@
+@@ -532,6 +591,8 @@
+ {
+ 	if (mci->aicr_pd)
+ 		return mci->aicr_pd;
++	if (mci->aicr_qc)
++		return mci->aicr_qc;
+ 
+ 	switch (mci->psy_usb_type) {
+ 	case POWER_SUPPLY_USB_TYPE_CDP:
+@@ -555,6 +616,7 @@
+ 		/* No VBUS: keep the charge path in force-sleep and reset PD state. */
+ 		mci->aicr_pd = 0;
+ 		mci->pd_volt = 0;
++		mci->aicr_qc = 0;
+ 		mci->mivr = 4400000;
+ 		val.intval = 0;
+ 		ret = mt6360_charger_set_online(mci, &val);
+@@ -759,7 +821,23 @@
  	union power_supply_propval val = { };
  	u32 pd_cur = 0;
  	u32 pd_volt = 0;
@@ -2891,7 +2980,7 @@
  
  	/* Query negotiated current and voltage from supplier */
  	ret = power_supply_get_property_from_supplier(psy,
-@@ -783,6 +836,32 @@
+@@ -783,6 +861,32 @@
  			if (!pd_volt && !power_supply_get_property(tcpm_psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val) && val.intval > 0)
  				pd_volt = val.intval;
  			power_supply_put(tcpm_psy);
@@ -2924,7 +3013,7 @@
  		}
  	}
  
-@@ -813,6 +892,292 @@
+@@ -813,6 +917,292 @@
  	}
  }
  
@@ -3217,7 +3306,7 @@
  static const struct power_supply_desc mt6360_charger_desc = {
  	.type			= POWER_SUPPLY_TYPE_USB,
  	.properties		= mt6360_charger_properties,
-@@ -824,6 +1189,7 @@
+@@ -824,6 +1214,7 @@
  	.usb_types		= BIT(POWER_SUPPLY_USB_TYPE_SDP) |
  				  BIT(POWER_SUPPLY_USB_TYPE_CDP) |
  				  BIT(POWER_SUPPLY_USB_TYPE_DCP) |
@@ -3225,7 +3314,7 @@
  				  BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
  };
  
-@@ -867,6 +1233,95 @@
+@@ -867,6 +1258,95 @@
  
  #define BATT_1PCT_UAS (145440000LL)
  
@@ -3321,7 +3410,7 @@
  static int mt6360_battery_get_capacity(struct mt6360_chg_info *mci)
  {
  	union power_supply_propval status_val = { };
-@@ -880,7 +1335,7 @@
+@@ -880,7 +1360,7 @@
  	if (mci->chan_vbat && !iio_read_channel_processed(mci->chan_vbat, &volt_mv))
  		volt_uv = volt_mv * 1000;
  
@@ -3330,7 +3419,7 @@
  
  	if (!mt6360_charger_get_status(mci, &status_val))
  		chg_status = status_val.intval;
-@@ -917,6 +1372,15 @@
+@@ -917,6 +1397,15 @@
  	if (elapsed_ms > 0) {
  		mci->coulomb_charge_uas += (s64)cur_ua * elapsed_ms / 1000;
  		mci->last_coulomb_sample = now;
@@ -3346,7 +3435,7 @@
  	}
  
  	/* Rate limit and monotonicity filter (MediaTek GM3.0 style) */
-@@ -935,7 +1399,7 @@
+@@ -935,7 +1424,7 @@
  		 * Pacing: increment at most 1% every 20s or on 1% Coulomb accumulation.
  		 */
  		if (mci->ui_soc < 100 && target_soc > mci->ui_soc) {
@@ -3355,7 +3444,7 @@
  				mci->ui_soc++;
  				mci->last_soc_update = now;
  				mci->coulomb_charge_uas = 0;
-@@ -948,7 +1412,7 @@
+@@ -948,7 +1437,7 @@
  		 * Pacing: decrement at most 1% every 30s or on 1% Coulomb discharge.
  		 */
  		if (mci->ui_soc > 0 && target_soc < mci->ui_soc) {
@@ -3364,7 +3453,7 @@
  				mci->ui_soc--;
  				mci->last_soc_update = now;
  				mci->coulomb_charge_uas = 0;
-@@ -982,10 +1446,10 @@
+@@ -982,10 +1471,10 @@
  		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
  		return 0;
  	case POWER_SUPPLY_PROP_MODEL_NAME:
@@ -3377,7 +3466,7 @@
  		return 0;
  	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
  		if (mci->chan_vbat) {
-@@ -997,7 +1461,7 @@
+@@ -997,7 +1486,7 @@
  		}
  		return -ENODATA;
  	case POWER_SUPPLY_PROP_CURRENT_NOW:
@@ -3386,7 +3475,7 @@
  	case POWER_SUPPLY_PROP_CHARGE_FULL:
  		if (mci->bat_info && mci->bat_info->charge_full_design_uah > 0)
  			val->intval = mci->bat_info->charge_full_design_uah;
-@@ -1018,21 +1482,7 @@
+@@ -1018,21 +1507,7 @@
  		return 0;
  	}
  	case POWER_SUPPLY_PROP_TEMP:
@@ -3409,7 +3498,7 @@
  		return 0;
  	case POWER_SUPPLY_PROP_VOLTAGE_OCV: {
  		int cur_ua = 0, v_ocv_uv;
-@@ -1045,7 +1495,7 @@
+@@ -1045,7 +1520,7 @@
  		if (volt_uv <= 0)
  			volt_uv = 4100000;
  
@@ -3418,7 +3507,7 @@
  		v_ocv_uv = volt_uv - (int)(((s64)cur_ua * 135) / 1000);
  		val->intval = clamp(v_ocv_uv, 2800000, 4400000);
  		return 0;
-@@ -1110,6 +1560,17 @@
+@@ -1110,6 +1585,27 @@
  		goto out;
  	usb_status &= MT6360_USB_STATUS_MASK;
  	usb_status >>= MT6360_USB_STATUS_SHFT;
@@ -3433,10 +3522,171 @@
 +			 usb_status);
 +		goto out;
 +	}
++	if (usb_status == MT6360_CHG_TYPE_DCP) {
++		/* keep D+/D- routed to the MT6360 for QC/HVDCP */
++		mci->tc_dcp = true;
++	} else if (usb_status == MT6360_CHG_TYPE_SDP ||
++		   usb_status == MT6360_CHG_TYPE_SDPNSTD ||
++		   usb_status == MT6360_CHG_TYPE_CDP) {
++		/* data host: give D+/D- back to the USB PHY */
++		mci->tc_dcp = false;
++		mt6360_bc11_set(mci, false);
++	}
  	switch (usb_status) {
  	case MT6360_CHG_TYPE_NOVBUS:
  		dev_dbg(mci->dev, "Received attach interrupt, no vbus\n");
-@@ -1173,13 +1634,21 @@
+@@ -1146,9 +1642,135 @@
+ 		if (mci->psy_bat)
+ 			power_supply_changed(mci->psy_bat);
+ 	}
++	if (usb_status == MT6360_CHG_TYPE_DCP &&
++	    mci->qc_phase == MT6360_QC_IDLE) {
++		mci->qc_supported = false;
++		mci->qc_active = false;
++		mci->qc_phase = MT6360_QC_DETECT_START;
++		schedule_delayed_work(&mci->qc_work, msecs_to_jiffies(200));
++	}
+ out:
+ 	mutex_unlock(&mci->chgdet_lock);
+ 	return IRQ_HANDLED;
++}
++
++static void mt6360_bc11_set(struct mt6360_chg_info *mci, bool on)
++{
++	int ret;
++
++	if (!mci->usb_phy)
++		return;
++	ret = mtk_tphy_switch_to_bc11(mci->usb_phy, on);
++	if (ret)
++		dev_warn(mci->dev, "bc11 switch %s failed: %d\n",
++			 on ? "on" : "off", ret);
++	mci->bc11_on = on;
++	dev_info(mci->dev, "bc11 switch %s (ret=%d)\n", on ? "on" : "off", ret);
++}
++
++static void mt6360_qc_apply_and_notify(struct mt6360_chg_info *mci)
++{
++	mt6360_charger_apply_policy(mci, true);
++	if (mci->psy)
++		power_supply_changed(mci->psy);
++	if (mci->psy_bat)
++		power_supply_changed(mci->psy_bat);
++}
++
++static void mt6360_qc_request_9v(struct mt6360_chg_info *mci)
++{
++	unsigned int dpdm = 0;
++	int vbus_mv = 0;
++
++	/* force 5V first, then request 9V (vendor sequence 0x15 -> 0x18) */
++	regmap_update_bits(mci->regmap, MT6360_PMU_DPDM_CTRL, 0x1f, 0x15);
++	msleep(300);
++	regmap_update_bits(mci->regmap, MT6360_PMU_DPDM_CTRL, 0x1f, 0x18);
++	msleep(300);
++	regmap_read(mci->regmap, MT6360_PMU_DPDM_CTRL, &dpdm);
++	mt6360_read_vbus_mv(mci, &vbus_mv);
++	if (vbus_mv > 7500) {
++		mci->qc_active = true;
++		mci->aicr_qc = 2000000;
++		mci->mivr = 8000000;
++		mt6360_qc_apply_and_notify(mci);
++		dev_info(mci->dev,
++			 "qc: 9V active vbus=%d mV DPDM=0x%02x (mivr 8.0V, aicr 2A, ichg 3A)\n",
++			 vbus_mv, dpdm & 0xff);
++	} else {
++		dev_info(mci->dev, "qc: 9V request failed vbus=%d mV DPDM=0x%02x\n",
++			 vbus_mv, dpdm & 0xff);
++		regmap_update_bits(mci->regmap, MT6360_PMU_DPDM_CTRL, 0x1f, 0x15);
++	}
++}
++
++static void mt6360_qc_work(struct work_struct *work)
++{
++	struct mt6360_chg_info *mci = container_of(to_delayed_work(work),
++						   struct mt6360_chg_info, qc_work);
++	unsigned int dev = 0;
++	bool attached = false;
++	int ret, soc, temp_dc;
++
++	mutex_lock(&mci->chgdet_lock);
++	ret = mt6360_get_chrdet_ext_stat(mci, &attached);
++	if (ret || !attached || !mci->tc_dcp) {
++		mci->qc_phase = MT6360_QC_IDLE;
++		goto out;
++	}
++
++	if (mci->qc_phase == MT6360_QC_DETECT_START) {
++		dev_info(mci->dev, "qc: starting HVDCP detection\n");
++		regmap_write(mci->regmap, MT6360_PMU_HVDCP_DEVICE_TYPE, 0x00);
++		regmap_write(mci->regmap, MT6360_PMU_DPDM_CTRL, 0x00);
++		regmap_update_bits(mci->regmap, MT6360_PMU_HVDCP_DEVICE_TYPE,
++				   MT6360_HVDCP_EN_MASK, MT6360_HVDCP_EN_MASK);
++		/* BC1.2 retry, as vendor mt6360_enable_hvdcp_detect() does */
++		regmap_update_bits(mci->regmap, MT6360_PMU_DEVICE_TYPE,
++				   MT6360_USBCHGEN_MASK, 0);
++		usleep_range(20000, 30000);
++		regmap_update_bits(mci->regmap, MT6360_PMU_DEVICE_TYPE,
++				   MT6360_USBCHGEN_MASK, MT6360_USBCHGEN_MASK);
++		mci->qc_phase = MT6360_QC_DETECT_WAIT;
++		schedule_delayed_work(&mci->qc_work, msecs_to_jiffies(3000));
++		goto out;
++	}
++
++	if (mci->qc_phase == MT6360_QC_DETECT_WAIT) {
++		regmap_read(mci->regmap, MT6360_PMU_DEVICE_TYPE, &dev);
++		if (!(dev & MT6360_HVDCP_DET_MASK)) {
++			dev_info(mci->dev,
++				 "qc: HVDCP not detected (DEVICE_TYPE=0x%02x), plain DCP 1.5A\n",
++				 dev & 0xff);
++			mci->qc_supported = false;
++			mci->qc_phase = MT6360_QC_IDLE;
++			goto out;
++		}
++		mci->qc_supported = true;
++		dev_info(mci->dev, "qc: HVDCP detected (DEVICE_TYPE=0x%02x)\n",
++			 dev & 0xff);
++		mci->qc_phase = MT6360_QC_MONITOR;
++	}
++
++	/* QC_MONITOR: manage 9V / 5V according to battery state */
++	soc = mt6360_battery_get_capacity(mci);
++	temp_dc = mt6360_battery_get_temp_dc(mci);
++	if (mci->qc_active && (soc >= qc_soc_limit || temp_dc > 420)) {
++		dev_info(mci->dev, "qc: drop to 5V (soc=%d temp=%d)\n",
++			 soc, temp_dc);
++		regmap_update_bits(mci->regmap, MT6360_PMU_DPDM_CTRL, 0x1f, 0x15);
++		msleep(200);
++		mci->qc_active = false;
++		mci->aicr_qc = 0;
++		mci->mivr = 4400000;
++		mt6360_qc_apply_and_notify(mci);
++	} else if (!mci->qc_active && soc < qc_soc_limit - 2 &&
++		   temp_dc <= 400) {
++		mt6360_qc_request_9v(mci);
++	}
++	schedule_delayed_work(&mci->qc_work, msecs_to_jiffies(5000));
++out:
++	mutex_unlock(&mci->chgdet_lock);
+ }
+ 
+ static void mt6360_handle_chrdet_ext_evt(struct mt6360_chg_info *mci)
+@@ -1167,19 +1789,38 @@
+ 	mci->pwr_rdy = pwr_rdy;
+ 	dev_dbg(mci->dev, "Received vbus interrupt, pwr_rdy = %d\n", pwr_rdy);
+ 	if (!pwr_rdy) {
++		cancel_delayed_work(&mci->qc_work);
++		mci->qc_phase = MT6360_QC_IDLE;
++		mci->qc_supported = false;
++		mci->qc_active = false;
++		mci->tc_dcp = false;
++		mci->aicr_qc = 0;
++		regmap_write(mci->regmap, MT6360_PMU_HVDCP_DEVICE_TYPE, 0x00);
++		regmap_write(mci->regmap, MT6360_PMU_DPDM_CTRL, 0x00);
++		mt6360_bc11_set(mci, false);
+ 		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+ 		mt6360_charger_apply_policy(mci, false);
+ 		power_supply_changed(mci->psy);
  		if (mci->psy_bat)
  			power_supply_changed(mci->psy_bat);
  	}
@@ -3447,6 +3697,8 @@
 +	 * mt6360_charger.bc12_enable parameter (write 0 to
 +	 * /sys/module/mt6360_charger/parameters/bc12_enable to turn it off).
 +	 */
++	if (pwr_rdy && bc12_enable)
++		mt6360_bc11_set(mci, true);
  	ret = regmap_update_bits(mci->regmap,
  				 MT6360_PMU_DEVICE_TYPE,
  				 MT6360_USBCHGEN_MASK,
@@ -3460,7 +3712,7 @@
  	/*
  	 * VBUS is present but BC1.2 has not run yet, so assume the most
  	 * restrictive source: charging starts at the SDP limit instead of
-@@ -1235,6 +1704,7 @@
+@@ -1235,6 +1876,7 @@
  	} irq_descs[] = {
  		{ "attach_i", mt6360_pmu_attach_i_handler },
  		{ "chrdet_ext_evt", mt6360_pmu_chrdet_ext_evt_handler },
@@ -3468,7 +3720,7 @@
  		{ "chg_termi", mt6360_pmu_chg_state_handler },
  		{ "chg_rechgi", mt6360_pmu_chg_state_handler },
  		{ "chg_ieoci", mt6360_pmu_chg_state_handler }
-@@ -1367,6 +1837,10 @@
+@@ -1367,6 +2009,11 @@
  	mci->ui_soc = -1;
  	mutex_init(&mci->chgdet_lock);
  	mutex_init(&mci->soc_lock);
@@ -3476,10 +3728,11 @@
 +	init_completion(&mci->pumpx_done);
 +	INIT_WORK(&mci->pe_work, mt6360_pe20_work);
 +	INIT_WORK(&mci->hvdcp_work, mt6360_hvdcp_work);
++	INIT_DELAYED_WORK(&mci->qc_work, mt6360_qc_work);
  	platform_set_drvdata(pdev, mci);
  	ret = devm_work_autocancel(&pdev->dev, &mci->chrdet_work, mt6360_chrdet_work);
  	if (ret)
-@@ -1425,6 +1899,18 @@
+@@ -1425,6 +2072,27 @@
  		mci->chan_temp = NULL;
  	}
  
@@ -3495,10 +3748,19 @@
 +		mci->chan_vbus = NULL;
 +	}
 +
++	mci->usb_phy = devm_phy_get(&pdev->dev, "usb-phy");
++	if (IS_ERR(mci->usb_phy)) {
++		ret = PTR_ERR(mci->usb_phy);
++		if (ret == -EPROBE_DEFER)
++			return ret;
++		dev_warn(&pdev->dev, "No usb-phy for BC1.1 switch: %d\n", ret);
++		mci->usb_phy = NULL;
++	}
++
  	ret = mt6360_chg_init_setting(mci);
  	if (ret)
  		return dev_err_probe(&pdev->dev, ret, "Failed to initial setting\n");
-@@ -1470,7 +1956,23 @@
+@@ -1470,7 +2138,23 @@
  	if (IS_ERR(mci->otg_rdev))
  		return PTR_ERR(mci->otg_rdev);
  
