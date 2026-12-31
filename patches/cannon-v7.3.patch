@@ -1194,8 +1194,8 @@
 +			ov8856_out: endpoint {
 +				remote-endpoint = <&camsv3_in_ov8856>;
 +				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
-+				data-lanes = <1 2 3 4>;
-+				link-frequencies = /bits/ 64 <360000000 180000000>;
++				data-lanes = <1 2>;
++				link-frequencies = /bits/ 64 <720000000 360000000>;
 +			};
 +		};
 +	};
