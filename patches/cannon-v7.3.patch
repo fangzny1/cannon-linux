@@ -226,7 +226,7 @@
 
 --- a/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6853-xiaomi-cannon-runtime.dts
-@@ -0,0 +1,984 @@
+@@ -0,0 +1,985 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/dts-v1/;
 +
@@ -653,9 +653,10 @@
 +			power-supplies = <&mt6360_tcpc>;
 +			io-channels = <&mt6360_adc 4>,
 +				      <&mt6360_adc 6>,
++				      <&mt6360_adc 1>,
 +				      <&pmic_adc MT6359_AUXADC_BAT_TEMP>,
 +				      <&pmic_adc MT6359_AUXADC_VBIF>;
-+				io-channel-names = "vbat", "ibat", "temp", "vpull";
++				io-channel-names = "vbat", "ibat", "vbus", "temp", "vpull";
 +
 +			otg_vbus_regulator: usb-otg-vbus-regulator {
 +				regulator-name = "usb-otg-vbus";
@@ -2787,10 +2788,11 @@
 
 --- a/drivers/power/supply/mt6360_charger.c
 +++ b/drivers/power/supply/mt6360_charger.c
-@@ -19,6 +19,17 @@
+@@ -19,6 +19,18 @@
  #include <linux/property.h>
  #include <linux/regmap.h>
  #include <linux/regulator/driver.h>
++#include <linux/sysfs.h>
 +
 +/*
 + * Hardware BC1.2 charger-type detection (USBCHGEN) tells a DCP wall charger
@@ -2805,15 +2807,48 @@
  
  #define MT6360_PMU_CORE_CTRL2	0x306
  #define MT6360_PMU_CHG_CTRL1	0x311
-@@ -147,6 +158,7 @@
+@@ -32,6 +44,7 @@
+ #define MT6360_PMU_CHG_CTRL9	0x319
+ #define MT6360_PMU_CHG_CTRL10	0x31A
+ #define MT6360_PMU_CHG_CTRL13	0x31D
++#define MT6360_PMU_CHG_CTRL17	0x32B
+ #define MT6360_PMU_DEVICE_TYPE	0x322
+ #define MT6360_PMU_USB_STATUS1	0x327
+ #define MT6360_PMU_CHG_STAT	0x34A
+@@ -77,6 +90,10 @@
+ #define MT6360_APWDTRST_EN_MASK	BIT(7)
+ /* MT6360_PMU_CHG_CTRL13 */
+ #define MT6360_CHG_WDT_EN_MASK	BIT(7)
++/* MT6360_PMU_CHG_CTRL17 (PumpX / PE pattern engine) */
++#define MT6360_EN_PUMPX_MASK	BIT(7)
++#define MT6360_PUMPX_20_10_MASK	BIT(6)
++#define MT6360_PUMPX_DEC_MASK	GENMASK(4, 0)
+ /* MT6360_PMU_DEVICE_TYPE */
+ #define MT6360_USBCHGEN_MASK	BIT(7)
+ /* MT6360_PMU_USB_STATUS1 */
+@@ -147,6 +164,8 @@
  	struct iio_channel *chan_vbat;
  	struct iio_channel *chan_ibat;
  	struct iio_channel *chan_temp;
 +	struct iio_channel *chan_vbif;
++	struct iio_channel *chan_vbus;
  	struct regulator_dev *otg_rdev;
  	struct mutex chgdet_lock;
  	u32 vinovp;
-@@ -523,6 +535,8 @@
+@@ -168,6 +187,12 @@
+ 	s64 coulomb_charge_uas;
+ 	struct mutex soc_lock;
+ 	struct work_struct chrdet_work;
++	struct mutex pe_lock;
++	struct completion pumpx_done;
++	struct work_struct pe_work;
++	bool pe_busy;
++	bool pe_active;
++	int pe_last_vbus_mv;
+ };
+ 
+ enum mt6360_iinlmtsel {
+@@ -523,6 +548,8 @@
  		return "CDP";
  	case POWER_SUPPLY_USB_TYPE_DCP:
  		return "DCP";
@@ -2822,13 +2857,12 @@
  	default:
  		return "unknown";
  	}
-@@ -759,7 +773,23 @@
+@@ -759,7 +786,23 @@
  	union power_supply_propval val = { };
  	u32 pd_cur = 0;
  	u32 pd_volt = 0;
--	int ret;
 +	bool attached;
-+	int ret;
+ 	int ret;
 +
 +	/*
 +	 * Only follow the Type-C/PD supplier while VBUS is really present and
@@ -2847,7 +2881,7 @@
  
  	/* Query negotiated current and voltage from supplier */
  	ret = power_supply_get_property_from_supplier(psy,
-@@ -783,6 +813,32 @@
+@@ -783,6 +826,32 @@
  			if (!pd_volt && !power_supply_get_property(tcpm_psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val) && val.intval > 0)
  				pd_volt = val.intval;
  			power_supply_put(tcpm_psy);
@@ -2880,7 +2914,182 @@
  		}
  	}
  
-@@ -824,6 +880,7 @@
+@@ -813,6 +882,174 @@
+ 	}
+ }
+ 
++
++static int mt6360_read_vbus_mv(struct mt6360_chg_info *mci, int *mv)
++{
++	if (!mci->chan_vbus)
++		return -ENODEV;
++	return iio_read_channel_processed(mci->chan_vbus, mv);
++}
++
++static irqreturn_t mt6360_pmu_pumpx_donei_handler(int irq, void *data)
++{
++	struct mt6360_chg_info *mci = data;
++
++	complete(&mci->pumpx_done);
++	return IRQ_HANDLED;
++}
++
++/*
++ * Experimental MTK PE+ 2.0 (Pump Express Plus) support through the MT6360
++ * PumpX block.  Triggered manually with:
++ *   echo 1 > /sys/bus/platform/devices/mt6360-chg.3.auto/pe20_test
++ * 1) drop AICR to 100 mA so the adapter returns to 5 V
++ * 2) program CHG_CTRL17 (PE2.0 mode + voltage step) and toggle EN_PUMPX
++ * 3) the PumpX engine sends the D+/D- current pattern; pumpx_donei fires
++ * 4) read VBUS (VBUSDIV5 channel) to see whether the adapter raised it
++ */
++static int mt6360_pe20_send_pattern(struct mt6360_chg_info *mci, u32 target_uv)
++{
++	union power_supply_propval v = { };
++	unsigned int data;
++	long timeout;
++	int ret;
++
++	data = target_uv >= 5500000 ? (target_uv - 5500000) / 500000 : 0;
++	if (data > 0x1d)
++		data = 0x1d;
++
++	/* Same pre-pattern setup as the vendor driver. */
++	v.intval = 800000;
++	mt6360_charger_set_aicr(mci, &v);
++	v.intval = 2000000;
++	mt6360_charger_set_ichg(mci, &v);
++
++	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL17,
++				 MT6360_PUMPX_20_10_MASK,
++				 MT6360_PUMPX_20_10_MASK);
++	if (ret)
++		return ret;
++	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL17,
++				 MT6360_PUMPX_DEC_MASK, data);
++	if (ret)
++		return ret;
++
++	reinit_completion(&mci->pumpx_done);
++	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL17,
++				 MT6360_EN_PUMPX_MASK, 0);
++	if (ret)
++		return ret;
++	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL17,
++				 MT6360_EN_PUMPX_MASK, MT6360_EN_PUMPX_MASK);
++	if (ret)
++		return ret;
++
++	timeout = wait_for_completion_interruptible_timeout(&mci->pumpx_done,
++							    msecs_to_jiffies(1400));
++	if (timeout == 0)
++		return -ETIMEDOUT;
++	if (timeout < 0)
++		return -EINTR;
++	return 0;
++}
++
++static void mt6360_pe20_work(struct work_struct *work)
++{
++	struct mt6360_chg_info *mci = container_of(work, struct mt6360_chg_info,
++						   pe_work);
++	union power_supply_propval v = { };
++	const u32 target_mv = 8500;
++	int vbus_before = 0, vbus_after = 0;
++	int ret = -1, retry, ok = 0;
++
++	mutex_lock(&mci->pe_lock);
++	ret = mt6360_read_vbus_mv(mci, &vbus_before);
++	dev_info(mci->dev, "pe20: test start, vbus_vbat=%d mV (read ret=%d)\n",
++		 vbus_before, ret);
++
++	for (retry = 0; retry < 3; retry++) {
++		/* Reset adapter to 5 V default. */
++		v.intval = 4600000;
++		mt6360_charger_set_mivr(mci, &v);
++		v.intval = 100000;
++		mt6360_charger_set_aicr(mci, &v);
++		msleep(250);
++		v.intval = 500000;
++		mt6360_charger_set_aicr(mci, &v);
++		msleep(50);
++
++		vbus_before = 0;
++		mt6360_read_vbus_mv(mci, &vbus_before);
++		ret = mt6360_pe20_send_pattern(mci, target_mv * 1000);
++		msleep(60);
++		vbus_after = 0;
++		mt6360_read_vbus_mv(mci, &vbus_after);
++		dev_info(mci->dev,
++			 "pe20: try %d pattern_ret=%d vbus %d -> %d mV (target %u mV)\n",
++			 retry, ret, vbus_before, vbus_after, target_mv);
++		if (!ret && abs(vbus_after - (int)target_mv) < 500) {
++			ok = 1;
++			break;
++		}
++		v.intval = 4400000;
++		mt6360_charger_set_mivr(mci, &v);
++	}
++
++	if (ok) {
++		v.intval = 8000000;	/* VBUS 8.5 V minus 0.5 V headroom */
++		mt6360_charger_set_mivr(mci, &v);
++		v.intval = 2000000;
++		mt6360_charger_set_aicr(mci, &v);
++		v.intval = 3000000;
++		mt6360_charger_set_ichg(mci, &v);
++		dev_info(mci->dev,
++			 "pe20: CONNECTED vbus=%d mV, mivr=8.0V aicr=2A ichg=3A\n",
++			 vbus_after);
++		mci->pe_active = true;
++	} else {
++		v.intval = 4400000;
++		mt6360_charger_set_mivr(mci, &v);
++		v.intval = mci->aicr_pd ? mci->aicr_pd : mci->aicr_sdp;
++		mt6360_charger_set_aicr(mci, &v);
++		v.intval = 3000000;
++		mt6360_charger_set_ichg(mci, &v);
++		dev_info(mci->dev,
++			 "pe20: FAILED (adapter did not raise VBUS to %u mV)\n",
++			 target_mv);
++		mci->pe_active = false;
++	}
++	mci->pe_last_vbus_mv = vbus_after;
++	mci->pe_busy = false;
++	mutex_unlock(&mci->pe_lock);
++}
++
++static ssize_t pe20_test_show(struct device *dev, struct device_attribute *attr,
++			      char *buf)
++{
++	struct mt6360_chg_info *mci = dev_get_drvdata(dev);
++	int vbus = 0;
++
++	mt6360_read_vbus_mv(mci, &vbus);
++	return sysfs_emit(buf, "busy=%d active=%d last_vbus=%d now_vbus=%d\n",
++			  mci->pe_busy, mci->pe_active, mci->pe_last_vbus_mv,
++			  vbus);
++}
++
++static ssize_t pe20_test_store(struct device *dev, struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct mt6360_chg_info *mci = dev_get_drvdata(dev);
++
++	if (count && buf[0] == '1') {
++		if (mci->pe_busy)
++			return -EBUSY;
++		mci->pe_busy = true;
++		schedule_work(&mci->pe_work);
++	}
++	return count;
++}
++static DEVICE_ATTR_RW(pe20_test);
++
+ static const struct power_supply_desc mt6360_charger_desc = {
+ 	.type			= POWER_SUPPLY_TYPE_USB,
+ 	.properties		= mt6360_charger_properties,
+@@ -824,6 +1061,7 @@
  	.usb_types		= BIT(POWER_SUPPLY_USB_TYPE_SDP) |
  				  BIT(POWER_SUPPLY_USB_TYPE_CDP) |
  				  BIT(POWER_SUPPLY_USB_TYPE_DCP) |
@@ -2888,7 +3097,7 @@
  				  BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
  };
  
-@@ -867,6 +924,95 @@
+@@ -867,6 +1105,95 @@
  
  #define BATT_1PCT_UAS (145440000LL)
  
@@ -2984,7 +3193,7 @@
  static int mt6360_battery_get_capacity(struct mt6360_chg_info *mci)
  {
  	union power_supply_propval status_val = { };
-@@ -880,7 +1026,7 @@
+@@ -880,7 +1207,7 @@
  	if (mci->chan_vbat && !iio_read_channel_processed(mci->chan_vbat, &volt_mv))
  		volt_uv = volt_mv * 1000;
  
@@ -2993,7 +3202,7 @@
  
  	if (!mt6360_charger_get_status(mci, &status_val))
  		chg_status = status_val.intval;
-@@ -917,6 +1063,15 @@
+@@ -917,6 +1244,15 @@
  	if (elapsed_ms > 0) {
  		mci->coulomb_charge_uas += (s64)cur_ua * elapsed_ms / 1000;
  		mci->last_coulomb_sample = now;
@@ -3009,7 +3218,7 @@
  	}
  
  	/* Rate limit and monotonicity filter (MediaTek GM3.0 style) */
-@@ -935,7 +1090,7 @@
+@@ -935,7 +1271,7 @@
  		 * Pacing: increment at most 1% every 20s or on 1% Coulomb accumulation.
  		 */
  		if (mci->ui_soc < 100 && target_soc > mci->ui_soc) {
@@ -3018,7 +3227,7 @@
  				mci->ui_soc++;
  				mci->last_soc_update = now;
  				mci->coulomb_charge_uas = 0;
-@@ -948,7 +1103,7 @@
+@@ -948,7 +1284,7 @@
  		 * Pacing: decrement at most 1% every 30s or on 1% Coulomb discharge.
  		 */
  		if (mci->ui_soc > 0 && target_soc < mci->ui_soc) {
@@ -3027,7 +3236,7 @@
  				mci->ui_soc--;
  				mci->last_soc_update = now;
  				mci->coulomb_charge_uas = 0;
-@@ -982,10 +1137,10 @@
+@@ -982,10 +1318,10 @@
  		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
  		return 0;
  	case POWER_SUPPLY_PROP_MODEL_NAME:
@@ -3040,7 +3249,7 @@
  		return 0;
  	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
  		if (mci->chan_vbat) {
-@@ -997,7 +1152,7 @@
+@@ -997,7 +1333,7 @@
  		}
  		return -ENODATA;
  	case POWER_SUPPLY_PROP_CURRENT_NOW:
@@ -3049,7 +3258,7 @@
  	case POWER_SUPPLY_PROP_CHARGE_FULL:
  		if (mci->bat_info && mci->bat_info->charge_full_design_uah > 0)
  			val->intval = mci->bat_info->charge_full_design_uah;
-@@ -1018,21 +1173,7 @@
+@@ -1018,21 +1354,7 @@
  		return 0;
  	}
  	case POWER_SUPPLY_PROP_TEMP:
@@ -3072,7 +3281,7 @@
  		return 0;
  	case POWER_SUPPLY_PROP_VOLTAGE_OCV: {
  		int cur_ua = 0, v_ocv_uv;
-@@ -1045,7 +1186,7 @@
+@@ -1045,7 +1367,7 @@
  		if (volt_uv <= 0)
  			volt_uv = 4100000;
  
@@ -3081,7 +3290,7 @@
  		v_ocv_uv = volt_uv - (int)(((s64)cur_ua * 135) / 1000);
  		val->intval = clamp(v_ocv_uv, 2800000, 4400000);
  		return 0;
-@@ -1110,6 +1251,17 @@
+@@ -1110,6 +1432,17 @@
  		goto out;
  	usb_status &= MT6360_USB_STATUS_MASK;
  	usb_status >>= MT6360_USB_STATUS_SHFT;
@@ -3099,7 +3308,7 @@
  	switch (usb_status) {
  	case MT6360_CHG_TYPE_NOVBUS:
  		dev_dbg(mci->dev, "Received attach interrupt, no vbus\n");
-@@ -1173,13 +1325,21 @@
+@@ -1173,13 +1506,21 @@
  		if (mci->psy_bat)
  			power_supply_changed(mci->psy_bat);
  	}
@@ -3123,7 +3332,25 @@
  	/*
  	 * VBUS is present but BC1.2 has not run yet, so assume the most
  	 * restrictive source: charging starts at the SDP limit instead of
-@@ -1425,6 +1585,10 @@
+@@ -1235,6 +1576,7 @@
+ 	} irq_descs[] = {
+ 		{ "attach_i", mt6360_pmu_attach_i_handler },
+ 		{ "chrdet_ext_evt", mt6360_pmu_chrdet_ext_evt_handler },
++		{ "pumpx_donei", mt6360_pmu_pumpx_donei_handler },
+ 		{ "chg_termi", mt6360_pmu_chg_state_handler },
+ 		{ "chg_rechgi", mt6360_pmu_chg_state_handler },
+ 		{ "chg_ieoci", mt6360_pmu_chg_state_handler }
+@@ -1367,6 +1709,9 @@
+ 	mci->ui_soc = -1;
+ 	mutex_init(&mci->chgdet_lock);
+ 	mutex_init(&mci->soc_lock);
++	mutex_init(&mci->pe_lock);
++	init_completion(&mci->pumpx_done);
++	INIT_WORK(&mci->pe_work, mt6360_pe20_work);
+ 	platform_set_drvdata(pdev, mci);
+ 	ret = devm_work_autocancel(&pdev->dev, &mci->chrdet_work, mt6360_chrdet_work);
+ 	if (ret)
+@@ -1425,6 +1770,18 @@
  		mci->chan_temp = NULL;
  	}
  
@@ -3131,10 +3358,18 @@
 +	if (IS_ERR(mci->chan_vbif))
 +		mci->chan_vbif = NULL;
 +
++	mci->chan_vbus = devm_iio_channel_get(&pdev->dev, "vbus");
++	if (IS_ERR(mci->chan_vbus)) {
++		ret = PTR_ERR(mci->chan_vbus);
++		if (ret == -EPROBE_DEFER)
++			return ret;
++		mci->chan_vbus = NULL;
++	}
++
  	ret = mt6360_chg_init_setting(mci);
  	if (ret)
  		return dev_err_probe(&pdev->dev, ret, "Failed to initial setting\n");
-@@ -1470,6 +1634,15 @@
+@@ -1470,7 +1827,20 @@
  	if (IS_ERR(mci->otg_rdev))
  		return PTR_ERR(mci->otg_rdev);
  
@@ -3148,8 +3383,13 @@
 +	mt6360_charger_external_power_changed(mci->psy);
 +
  	schedule_work(&mci->chrdet_work);
++
++	ret = device_create_file(&pdev->dev, &dev_attr_pe20_test);
++	if (ret)
++		dev_warn(&pdev->dev, "Failed to create pe20_test attr: %d\n", ret);
  
  	return 0;
+ }
 
 --- a/drivers/soc/mediatek/mt6853-mmsys.h
 +++ b/drivers/soc/mediatek/mt6853-mmsys.h
