@@ -171,6 +171,13 @@ fi
 
 # Initialize hardware audio routing + PipeWire sink
 [ -x /usr/local/bin/cannon-audio-init ] && /usr/local/bin/cannon-audio-init &
+# Power down the MT6359 DAC/HP/lineout and AW87519 speaker PA while the
+# PipeWire sink volume is 0 (kills the audible analog noise floor during
+# muted playback; agent.md 10.114). Restarts automatically via systemctl shim.
+mkdir -p /var/log/shimctl
+if [ -x /usr/local/bin/cannon-audio-mute ]; then
+    /usr/local/bin/systemctl start cannon-audio-mute.service >/var/log/shimctl/cannon-audio-mute-boot.log 2>&1
+fi
 
 # Auto-start Wi-Fi hotspot if persistent autostart=on or one-shot flag set
 [ -x /usr/local/bin/tools ] && /usr/local/bin/tools hotspot boot >> /var/log/cannon-hotspot-boot.log 2>&1 &

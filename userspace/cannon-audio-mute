@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""cannon-audio-mute - keep the MT6359/AW87519 output stage silent while the
+default PipeWire sink has volume 0 (or is muted).
+
+DroidLoom's Android volume is applied to the host's default output
+(droidloom-audio -> sink "cannon_audio"). While a video/audio plays with the
+volume at 0, PipeWire still feeds digital zeros to plughw:0,0, so the MT6359
+DAC/HP/lineout and the AW87519 speaker PA stay powered and their analog noise
+floor is audible as a soft hiss ("huhu") on speaker and headphones.
+
+This daemon watches the default sink volume/mute (pactl events + 1 s poll
+fallback). While effectively silent it switches the card's DAPM pin switches
+'Speaker' and 'Headphone Jack' off (DAPM then powers down DAC, HP, lineout
+and the speaker PA: GPIO 140 low). They are switched back on as soon as the
+volume rises above zero, so playback resumes normally.
+"""
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+
+ENV = dict(os.environ, XDG_RUNTIME_DIR="/run/user/0",
+           DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/0/bus")
+CARD = "0"
+SINK = "cannon_audio"
+SWITCHES_ON = ("Headphone Jack", "Speaker")
+SWITCHES_OFF = ("Speaker", "Headphone Jack")
+POLL_SECS = 1.0
+RESYNC_EVERY = 15
+WPCTL = "/usr/bin/wpctl"
+PACTL = "/usr/bin/pactl"
+AMIXER = "/usr/bin/amixer"
+
+
+def log(msg):
+    print("%s %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+
+
+def run(args, timeout=5):
+    try:
+        p = subprocess.run(args, env=ENV, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True, timeout=timeout)
+        return p.stdout or ""
+    except Exception:
+        return ""
+
+
+def sink_audible():
+    """True = output audible, False = volume 0 or muted, None = unknown."""
+    out = run([WPCTL, "get-volume", "@DEFAULT_AUDIO_SINK@"])
+    m = re.search(r"Volume:\s*([0-9.]+)", out)
+    if m:
+        return float(m.group(1)) > 0.0 and "MUTED" not in out
+    # Fallback: query the known sink directly with pactl
+    vol_out = run([PACTL, "get-sink-volume", SINK])
+    percents = [int(x) for x in re.findall(r"/\s*(\d+)\s*%", vol_out)]
+    if not percents:
+        return None
+    muted = "yes" in run([PACTL, "get-sink-mute", SINK]).lower()
+    return max(percents) > 0 and not muted
+
+
+def switch_on(name):
+    out = run([AMIXER, "-c", CARD, "sget", name])
+    m = re.search(r"\[(on|off)\]", out)
+    return None if not m else m.group(1) == "on"
+
+
+def outputs_state():
+    """True = both outputs on, False = both off, None = mixed/unknown."""
+    states = [switch_on(n) for n in SWITCHES_ON]
+    if None in states:
+        return None
+    if all(states):
+        return True
+    if not any(states):
+        return False
+    return None
+
+
+def apply(on, reason, applied):
+    for name in (SWITCHES_ON if on else SWITCHES_OFF):
+        run([AMIXER, "-c", CARD, "sset", name, "on" if on else "off"])
+    if applied is not on:
+        log("outputs %s (%s)" % ("ON" if on else "OFF", reason))
+    return on
+
+
+def serve():
+    log("started")
+    applied = None
+    ticks = 0
+    while True:
+        proc = None
+        try:
+            proc = subprocess.Popen([PACTL, "subscribe"], env=ENV,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True)
+            while True:
+                rd, _, _ = select.select([proc.stdout], [], [], POLL_SECS)
+                if rd:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    # debounce: coalesce bursts of volume slider events
+                    time.sleep(0.01)
+                    while select.select([proc.stdout], [], [], 0)[0]:
+                        if not proc.stdout.readline():
+                            break
+                audible = sink_audible()
+                if audible is not None and audible != applied:
+                    applied = apply(audible,
+                                    "volume 0/muted" if not audible else "volume raised",
+                                    applied)
+                ticks += 1
+                if ticks >= RESYNC_EVERY:
+                    ticks = 0
+                    actual = outputs_state()
+                    if actual is not None and actual != applied:
+                        applied = actual
+        except Exception as e:
+            log("loop error: %s" % e)
+        finally:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        time.sleep(0.5)
+
+
+def main():
+    for _ in range(60):
+        if os.path.exists("/dev/snd/controlC0"):
+            break
+        time.sleep(1)
+    else:
+        log("sound card missing; exiting")
+        return 1
+    serve()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        pass
