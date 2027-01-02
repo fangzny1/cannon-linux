@@ -105,6 +105,7 @@ static unsigned int tx_queue;
 static bool running;
 static bool faulted;
 static bool allow_tx = true;
+static unsigned int md_bank_base = 0x96000000U;
 static int last_error;
 static unsigned long interrupts;
 static unsigned long ul_not_ready_events;
@@ -125,6 +126,9 @@ module_param(netif, uint, 0444);
 module_param(num_netifs, uint, 0444);
 module_param(tx_queue, uint, 0644);
 module_param(allow_tx, bool, 0644);
+module_param(md_bank_base, uint, 0444);
+MODULE_PARM_DESC(md_bank_base,
+		 "AP base phys addr for MD DPMAIF bank0/1 remap (32 MiB aligned; cannon=0x96000000)");
 module_param(faulted, bool, 0444);
 module_param(last_error, int, 0444);
 module_param(interrupts, ulong, 0444);
@@ -591,6 +595,7 @@ static int dpmaif_set_run(const char *value, const struct kernel_param *paramete
 	struct dpmaif_device *device;
 	bool enable;
 	dma_addr_t transmit[CANNON_DPMAIF_TX_QUEUES];
+	u32 prev_map0a, prev_map0c;
 	int result = kstrtobool(value, &enable);
 
 	if (result)
@@ -636,6 +641,16 @@ static int dpmaif_set_run(const char *value, const struct kernel_param *paramete
 		result = -EAGAIN;
 		goto unlock;
 	}
+	if (!md_bank_base || (md_bank_base & 0x01ffffffU) ||
+	    md_bank_base > 0xe0000000U) {
+		dev_err(&device->platform->dev,
+			"invalid md_bank_base=0x%08x (must be non-zero, 32 MiB aligned, <=0xe0000000)\n",
+			md_bank_base);
+		result = -EINVAL;
+		goto unlock;
+	}
+	prev_map0a = readl(device->hw.ao + 0x800 + NRL2_DPMAIF_MISC_AO_REMAP_BANK0_MAPA);
+	prev_map0c = readl(device->hw.ao + 0x800 + NRL2_DPMAIF_MISC_AO_REMAP_BANK0_MAPC);
 	__module_get(THIS_MODULE);
 	device->started = true;
 	device->pinned = true;
@@ -643,7 +658,8 @@ static int dpmaif_set_run(const char *value, const struct kernel_param *paramete
 	for (unsigned int q = 0; q < CANNON_DPMAIF_TX_QUEUES; q++)
 		transmit[q] = device->tx[q].address;
 	result = dpmaif_hw_start(&device->hw, device->bat[0].address,
-				 device->bat[1].address, device->pit_address, transmit);
+				 device->bat[1].address, device->pit_address, transmit,
+				 md_bank_base);
 	if (result) {
 		last_error = result;
 		faulted = true;
@@ -659,8 +675,11 @@ static int dpmaif_set_run(const char *value, const struct kernel_param *paramete
 			netif_carrier_on(device->netdevs[i]);
 	schedule_delayed_work(&device->service, 0);
 	dev_info(&device->platform->dev,
-		 "cannon-dpmaif DMA started (%u netifs, tx_queue=%u)\n",
-		 device->num_netifs, READ_ONCE(tx_queue));
+		 "cannon-dpmaif DMA started (%u netifs, tx_queue=%u, md_bank_base=0x%08x, map0a=%08x->%08x, map0c=%08x->%08x, map1d=%08x)\n",
+		 device->num_netifs, READ_ONCE(tx_queue), md_bank_base,
+		 prev_map0a, readl(device->hw.ao + 0x800 + NRL2_DPMAIF_MISC_AO_REMAP_BANK0_MAPA),
+		 prev_map0c, readl(device->hw.ao + 0x800 + NRL2_DPMAIF_MISC_AO_REMAP_BANK0_MAPC),
+		 readl(device->hw.ao + 0x800 + NRL2_DPMAIF_MISC_AO_REMAP_BANK1_MAPD));
 unlock:
 	mutex_unlock(&device->lock);
 control_unlock:

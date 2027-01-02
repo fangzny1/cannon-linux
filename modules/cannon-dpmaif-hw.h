@@ -169,7 +169,8 @@ static inline bool dpmaif_hw_start_ready(struct pecm30_dpmaif_hw *hw)
 
 static inline int dpmaif_hw_start(struct pecm30_dpmaif_hw *hw,
 				 dma_addr_t bat, dma_addr_t fragments,
-				 dma_addr_t pit, const dma_addr_t transmit[4])
+				 dma_addr_t pit, const dma_addr_t transmit[4],
+				 u32 md_bank_base)
 {
 	const u32 remap_registers[] = {
 		NRL2_DPMAIF_MISC_AO_REMAP_BANK0_MAPA, NRL2_DPMAIF_MISC_AO_REMAP_BANK0_MAPB,
@@ -179,7 +180,7 @@ static inline int dpmaif_hw_start(struct pecm30_dpmaif_hw *hw,
 	};
 	void __iomem *ao_downlink = hw->ao + 0x400;
 	void __iomem *downlink = hw->pd + 0x100;
-	u32 physical = 0xe0000000;
+	u32 physical = md_bank_base;
 	int result;
 
 	writel(0x7f, hw->pd + 0x400 + NRL2_DPMAIF_AP_MISC_CG_EN);
